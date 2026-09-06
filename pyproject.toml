@@ -16,6 +16,9 @@ dev = [
     "pytest",
 ]
 
+[project.scripts]
+agent = "agentmeshai.cli:main"
+
 [build-system]
 requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"

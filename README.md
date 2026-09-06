@@ -8,10 +8,15 @@ at a real codebase.
 
 **Status: early.** File-editing tools (`read_file`, `write_file`,
 `apply_patch`, `run_command`), a context optimizer that compresses
-oversized tool output before it reaches the model, and a model router
-that chooses which provider handles each call are the three layers added
-on top of the framework so far — see [Build sequence](#build-sequence)
-for what's next.
+oversized tool output before it reaches the model, a model router that
+chooses which provider handles each call, and the first CLI command
+(`agent do "<task>"`) built on all three, are what's here so far — see
+[Build sequence](#build-sequence) for what's next.
+
+```bash
+pip install -e ".[dev]"
+agent do "Add a docstring to the parse_config function" --project-root ./myproject
+```
 
 ## Why agentmeshai as the foundation
 
@@ -77,6 +82,13 @@ given run configures a `ContextOptimizer`.
   compatible one real-world OpenAI and DeepSeek both fit) mean the agent
   loop never knows which provider actually answered a call.
   → [`docs/router.md`](docs/router.md)
+- **Task mode** — the `agent do "<task>"` CLI command: a sane default
+  per-task budget (overridable via flags), Step 1's tools wired through
+  Step 2's optimizer and Step 3's router, and a completion summary —
+  files changed, commands run and their exit codes, tokens used, and an
+  estimated cost. A hit budget is reported plainly, never silently
+  exceeded or dressed up as success.
+  → [`docs/task-mode.md`](docs/task-mode.md)
 
 ## Documentation
 
@@ -110,7 +122,13 @@ tests as the checkpoint before the next step depends on it:
   (real request/response translation, unit-tested against a fake
   transport — no real OpenAI/DeepSeek key available to verify against
   the actual services yet).
-- **Step 4-7 — Coding agent modes** (`agent do`, `agent scan`, `agent fix`,
+- **Step 4 — Coding agent: task mode.** Done — `agent do "<task>"`,
+  a sane default budget (`$2.00` / 30 steps / 10 minutes, overridable),
+  Step 1's tools wired through Step 2's optimizer (on by default for this
+  CLI) and Step 3's router (opt-in via `--router-settings`), and a
+  completion summary (files changed, commands run, tokens, estimated
+  cost) that reports a hit budget plainly rather than continuing past it.
+- **Step 5-7 — Coding agent modes** (`agent scan`, `agent fix`,
   `agent chat`). Not started.
 
 ## Limitations
@@ -170,6 +188,16 @@ Known and deliberate, so you can judge whether this fits:
   only the router's own default and `AgentConfig.model_override` decide
   the model. Easy to miss if a caller expects `config.model` to still
   matter once routing is turned on; see [`docs/router.md`](docs/router.md).
+- **`event_log.DEFAULT_PRICING`'s OpenAI/DeepSeek entries are approximate
+  public list prices, not verified against either provider's current
+  pricing page.** Added so task mode's cost estimate doesn't simply crash
+  (`UnknownModelError`) the first time a router is pointed at one of
+  those models; a model routed to that isn't in this table still does
+  raise rather than silently reporting a wrong cost.
+- **`agent do` defaults `--optimize` to on** — a CLI-level product
+  default, not a change to the framework's own neutrality (`Agent`'s own
+  `context_optimizer` constructor argument still defaults to `None`/off).
+  `--no-optimize` opts back out per invocation.
 
 ## Installing
 

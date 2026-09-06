@@ -137,6 +137,26 @@ DEFAULT_PRICING: dict[str, dict[str, float]] = {
         "input": _per_token(1.00),
         "output": _per_token(5.00),
     },
+    # Non-Anthropic models a ModelRouter (agentmeshai.router) may route to.
+    # Approximate public list prices at time of writing, not verified
+    # against either provider's current pricing page — update as prices
+    # change, same as every entry in this table.
+    "gpt-4o": {
+        "input": _per_token(2.50),
+        "output": _per_token(10.00),
+    },
+    "gpt-4o-mini": {
+        "input": _per_token(0.15),
+        "output": _per_token(0.60),
+    },
+    "deepseek-chat": {
+        "input": _per_token(0.27),
+        "output": _per_token(1.10),
+    },
+    "deepseek-reasoner": {
+        "input": _per_token(0.55),
+        "output": _per_token(2.19),
+    },
 }
 
 

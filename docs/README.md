@@ -21,6 +21,7 @@ For end-to-end runnable programs, see [`../examples/`](../examples/).
 | [`tools.md`](tools.md) | `agentmeshai.tools` | `read_file`, `write_file`, `apply_patch` (hash-checked conflict detection), `run_command` (sandboxed, timeout-enforced, output-truncated) |
 | [`context-optimizer.md`](context-optimizer.md) | `agentmeshai.context_compression` | Compresses oversized tool results before they reach the model, toggleable per run, replay-safe (including the LLM-fallback path), one JSONL metrics line per tool call |
 | [`router.md`](router.md) | `agentmeshai.router` | Config-driven provider/model selection per call, manual override, a hard refusal (never a silent fallback) for non-US-hosted providers without opt-in, thin uniform provider adapters (Anthropic, OpenAI-compatible), one JSONL metrics line per call |
+| [`task-mode.md`](task-mode.md) | `agentmeshai.task_mode`, `agentmeshai.cli` | The `agent do "<task>"` CLI command: a sane default budget, Step 1's tools wired to Step 2's optimizer and Step 3's router, and a summary of files changed, commands run, tokens, and cost |
 
 ## Reading order
 
@@ -41,9 +42,12 @@ If you're new to the repo:
 6. **`context-optimizer.md`** — because it touches `agent.md`'s loop
    (compression) and `event-log.md`'s replay (the `CONTEXT_COMPRESSION`
    event) at once; read those two first.
-7. **`router.md`** — last; independent of the optimizer (the two only
-   meet by optionally sharing a metrics file), but still sits in
-   `agent.md`'s loop, so read that first.
+7. **`router.md`** — independent of the optimizer (the two only meet by
+   optionally sharing a metrics file), but still sits in `agent.md`'s
+   loop, so read that first.
+8. **`task-mode.md`** — last; it's `tools.md`, `context-optimizer.md`,
+   and `router.md` wired together behind a CLI command, no new
+   primitive of its own.
 
 ## Module layout
 
@@ -57,6 +61,8 @@ agentmeshai/
   orchestrator.py     # Orchestrator, TaskNode — the multi-agent DAG
   context_compression.py  # ContextOptimizer — wires context_optimizer into the loop, replay-safely
   router.py           # ModelRouter, RouterSettings, ProviderAdapter, AnthropicAdapter, OpenAICompatibleAdapter
+  task_mode.py         # run_task, TaskSummary — the `agent do` engine
+  cli.py                # argparse entry point installed as the `agent` console script
   tools/
     filesystem.py     # FileEditingTools — read_file, write_file, apply_patch
     shell.py           # CommandRunner — run_command
