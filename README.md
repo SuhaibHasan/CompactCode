@@ -90,9 +90,10 @@ tests as the checkpoint before the next step depends on it:
 - **Step 2 — Context optimizer.** Done — wired into the agent loop as a
   toggleable, replay-safe pass-through layer for tool results, vendored
   from the upstream [CompactAI](https://github.com/SuhaibHasan/CompactAI)
-  repo. The one thing not yet done: a manual real-API benchmark run
-  (optimizer on vs. off, real repo, real task) — needs a live
-  `ANTHROPIC_API_KEY`, which this environment doesn't have configured.
+  repo. Manual real-API benchmark run (see [`eval/README.md`](eval/README.md)):
+  94.9% fewer tokens, 88.9% lower cost, same outcome — read that file's
+  caveats before citing the number, it's one run, not a validated
+  benchmark.
 - **Step 3 — Model router.** Not started.
 - **Step 4-7 — Coding agent modes** (`agent do`, `agent scan`, `agent fix`,
   `agent chat`). Not started.

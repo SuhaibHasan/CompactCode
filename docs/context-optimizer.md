@@ -117,11 +117,12 @@ run-level, per-tool breakdown possible here.
   compression layer are independent and both apply: truncation is a hard
   cap on worst-case size before anything else happens; compression then
   works within whatever wasn't truncated. Neither replaces the other.
-- No manual, real-API benchmark (real repo, real task, optimizer on vs.
-  off) has been run yet for this integration — doing so needs a live
-  `ANTHROPIC_API_KEY`, which this environment doesn't have configured.
-  CompactAI's own README has real-API results for the underlying
-  compression library in isolation; this integration's tests
-  (`tests/test_context_compression.py`) prove the wiring is correct
-  end-to-end against a fake client, not real-world token savings for
-  *this* agent loop specifically.
+- A real-API benchmark (real bug-fix task, optimizer on vs. off) has been
+  run once — see [`../eval/README.md`](../eval/README.md) and
+  `eval/agent_benchmark_results.json`: 94.9% fewer tokens, 88.9% lower
+  cost, same outcome (bug fixed, verified independently). Read the
+  caveats in that file before citing the number — it's one run, and
+  getting a clean comparison surfaced two unrelated real issues
+  (`apply_patch`'s strict diff matching, and both arms' tendency to
+  re-verify a passing result instead of concluding) that are worth
+  knowing about independent of the optimizer itself.
