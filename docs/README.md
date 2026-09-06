@@ -19,6 +19,7 @@ For end-to-end runnable programs, see [`../examples/`](../examples/).
 | [`agent.md`](agent.md) | `agentmeshai.agent` | The single-agent loop: what happens on every iteration, pausing for approval, resuming, replaying a recorded run |
 | [`orchestrator.md`](orchestrator.md) | `agentmeshai.orchestrator` | Multi-agent DAGs: dependency graphs, concurrent waves, a global budget on top of per-agent ones, orchestration-level replay and resume |
 | [`tools.md`](tools.md) | `agentmeshai.tools` | `read_file`, `write_file`, `apply_patch` (hash-checked conflict detection), `run_command` (sandboxed, timeout-enforced, output-truncated) |
+| [`context-optimizer.md`](context-optimizer.md) | `agentmeshai.context_compression` | Compresses oversized tool results before they reach the model, toggleable per run, replay-safe (including the LLM-fallback path), one JSONL metrics line per tool call |
 
 ## Reading order
 
@@ -36,6 +37,9 @@ If you're new to the repo:
 5. **`tools.md`** — the first thing built *on* the framework rather than
    part of it: ordinary tools registered through `registry.md`'s
    `ToolRegistry`, nothing more.
+6. **`context-optimizer.md`** — last, because it touches `agent.md`'s loop
+   (compression) and `event-log.md`'s replay (the `CONTEXT_COMPRESSION`
+   event) at once; read those two first.
 
 ## Module layout
 
@@ -47,7 +51,10 @@ agentmeshai/
   guardrails.py       # BudgetGuard, PermissionGuard, ApprovalManager, structured exceptions
   agent.py           # Agent — the single-agent loop
   orchestrator.py     # Orchestrator, TaskNode — the multi-agent DAG
+  context_compression.py  # ContextOptimizer — wires context_optimizer into the loop, replay-safely
   tools/
     filesystem.py     # FileEditingTools — read_file, write_file, apply_patch
     shell.py           # CommandRunner — run_command
+
+context_optimizer/    # vendored from CompactAI — classification, compression, cache-control placement
 ```

@@ -55,6 +55,7 @@ def test_event_type_members() -> None:
         "LLM_CALL",
         "TOOL_CALL",
         "TOOL_RESULT",
+        "CONTEXT_COMPRESSION",
         "APPROVAL_REQUESTED",
         "APPROVAL_GRANTED",
         "APPROVAL_DENIED",

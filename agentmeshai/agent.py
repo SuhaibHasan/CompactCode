@@ -27,6 +27,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from context_optimizer.cache_control import (
+    place_cache_control,
+    place_system_cache_control,
+)
+
+from .context_compression import ContextOptimizer
 from .event_log import (
     EventLog,
     PathLike,
@@ -96,6 +102,7 @@ class Agent:
         max_iterations: int = DEFAULT_MAX_ITERATIONS,
         extra_request_params: Optional[dict[str, Any]] = None,
         approval_manager: Optional[ApprovalManager] = None,
+        context_optimizer: Optional[ContextOptimizer] = None,
         time_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -123,6 +130,12 @@ class Agent:
             approval_manager: Records paused tool calls so a human can find
                 and resolve them. When omitted, a pause is still logged as
                 an event; it just is not enqueued anywhere.
+            context_optimizer: Compresses oversized tool-result text before
+                it is appended to the conversation sent to the model, and
+                logs before/after token metrics. Omitted (the default)
+                means every tool result goes to the model untouched — this
+                is a per-run, constructor-level toggle, never a hardcoded
+                behavior.
             time_fn: Monotonic clock, injectable for tests.
             sleep_fn: Sleep used for tool retry backoff, injectable for tests.
         """
@@ -144,6 +157,7 @@ class Agent:
             config.requires_approval_for, sleep_fn=sleep_fn
         )
         self.approval_manager = approval_manager
+        self.context_optimizer = context_optimizer
 
         self._client = client
         self._time_fn = time_fn
@@ -423,7 +437,36 @@ class Agent:
             log, name, params, result, block, call_event, state.run_id
         )
 
-        return _tool_result_block(block.get("id"), result)
+        outcome = _tool_result_block(block.get("id"), result)
+        return self._compress_outcome(outcome, name, log, replay, state.run_id)
+
+    def _compress_outcome(
+        self,
+        outcome: dict[str, Any],
+        tool_name: str,
+        log: EventLog,
+        replay: Optional[ReplayLog],
+        run_id: str,
+    ) -> dict[str, Any]:
+        """Run a tool_result block's content through the context optimizer.
+
+        A no-op — returning ``outcome`` unchanged — when this agent was
+        built without a :attr:`context_optimizer`. The raw, uncompressed
+        result was already logged by :meth:`_log_tool_result` before this
+        runs, so what replay serves back for ``TOOL_RESULT`` is unaffected
+        either way; only what gets appended to the model-facing
+        conversation changes here.
+        """
+        if self.context_optimizer is None:
+            return outcome
+        outcome["content"] = self.context_optimizer.compress(
+            tool_name=tool_name,
+            text=outcome["content"],
+            log=log,
+            replay=replay,
+            run_id=run_id,
+        )
+        return outcome
 
     def _log_tool_result(
         self,
@@ -466,11 +509,21 @@ class Agent:
         state: RunState,
     ) -> dict[str, Any]:
         """Issue one model call — or serve it from the recording — and log it."""
+        request_messages = messages
+        request_system = self.config.system_prompt
+        if self.context_optimizer is not None:
+            # Pure, deterministic functions of the current message list —
+            # unlike tool-result compression, there is nothing here that
+            # needs recording for replay: given the same messages, they
+            # place the same breakpoints whether live or replayed.
+            request_messages = place_cache_control(messages)
+            request_system = place_system_cache_control(request_system)
+
         request: dict[str, Any] = {
             "model": self.config.model,
             "max_tokens": self.max_tokens,
-            "system": self.config.system_prompt,
-            "messages": messages,
+            "system": request_system,
+            "messages": request_messages,
         }
         if tools:
             request["tools"] = tools
@@ -634,6 +687,9 @@ class Agent:
                 log, tool_name, params, result, block, None, resumed.run_id
             )
             outcome = _tool_result_block(block.get("id"), result)
+            outcome = self._compress_outcome(
+                outcome, tool_name, log, None, resumed.run_id
+            )
         else:
             # Denial is fed back as a failed tool result rather than ending
             # the run, so the model can explain or route around it — and it
@@ -651,6 +707,9 @@ class Agent:
                 log, tool_name, params, denial, block, None, resumed.run_id
             )
             outcome = _tool_result_block(block.get("id"), denial)
+            outcome = self._compress_outcome(
+                outcome, tool_name, log, None, resumed.run_id
+            )
 
         results = context.prior_results + [outcome]
 

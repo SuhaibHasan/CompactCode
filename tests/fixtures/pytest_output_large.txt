@@ -1,0 +1,79 @@
+============================= test session starts ==============================
+platform linux -- Python 3.11.15, pytest-8.0.0, pluggy-1.4.0 -- /usr/bin/python3
+cachedir: .pytest_cache
+rootdir: /home/user/project
+plugins: anyio-4.3.0, cov-5.0.0
+collected 62 items
+
+tests/test_api.py ........................................................ [ 90%]
+tests/test_api.py ......F...F                                             [100%]
+
+=================================== FAILURES ===================================
+_________________________________ test_create_user_returns_201 __________________________________
+
+    def test_create_user_returns_201():
+        client = TestClient(app)
+        response = client.post("/users", json={"name": "Ada", "email": "ada@example.com"})
+>       assert response.status_code == 201
+E       AssertionError: assert 500 == 201
+E        +  where 500 = <Response [500]>.status_code
+
+tests/test_api.py:44: AssertionError
+----------------------------- Captured stdout call -----------------------------
+INFO:app.routes.users:Received create_user request for Ada
+ERROR:app.routes.users:Unhandled exception in create_user
+Traceback (most recent call last):
+  File "/home/user/project/app/routes/users.py", line 22, in create_user
+    user = UserRepository.create(payload)
+  File "/home/user/project/app/repository.py", line 58, in create
+    db.session.add(record)
+  File "/home/user/project/app/db.py", line 12, in add
+    raise IntegrityError("duplicate key value violates unique constraint")
+app.db.IntegrityError: duplicate key value violates unique constraint
+----------------------------- Captured log call -----------------------------
+INFO     app.routes.users:users.py:20 Received create_user request for Ada
+ERROR    app.routes.users:users.py:24 Unhandled exception in create_user
+
+_________________________________ test_delete_user_missing_returns_404 __________________________________
+
+    def test_delete_user_missing_returns_404():
+        client = TestClient(app)
+        response = client.delete("/users/999")
+>       assert response.status_code == 404
+E       AssertionError: assert 200 == 404
+E        +  where 200 = <Response [200]>.status_code
+
+tests/test_api.py:61: AssertionError
+----------------------------- Captured stdout call -----------------------------
+INFO:app.routes.users:Received delete_user request for id=999
+WARNING:app.routes.users:delete_user did not raise NotFound for missing id
+----------------------------- Captured log call -----------------------------
+INFO     app.routes.users:users.py:70 Received delete_user request for id=999
+WARNING  app.routes.users:users.py:74 delete_user did not raise NotFound for missing id
+
+=============================== warnings summary ================================
+tests/test_api.py::test_list_users
+  /home/user/project/.venv/lib/python3.11/site-packages/starlette/routing.py:62: DeprecationWarning: on_event is deprecated, use lifespan event handlers instead.
+    on_event(...)
+
+tests/test_api.py::test_get_user
+  /home/user/project/.venv/lib/python3.11/site-packages/starlette/routing.py:62: DeprecationWarning: on_event is deprecated, use lifespan event handlers instead.
+    on_event(...)
+
+tests/test_api.py::test_update_user
+  /home/user/project/.venv/lib/python3.11/site-packages/starlette/routing.py:62: DeprecationWarning: on_event is deprecated, use lifespan event handlers instead.
+    on_event(...)
+
+tests/test_api.py::test_list_users_paginated
+  /home/user/project/.venv/lib/python3.11/site-packages/starlette/routing.py:62: DeprecationWarning: on_event is deprecated, use lifespan event handlers instead.
+    on_event(...)
+
+tests/test_api.py::test_get_user_not_found
+  /home/user/project/.venv/lib/python3.11/site-packages/starlette/routing.py:62: DeprecationWarning: on_event is deprecated, use lifespan event handlers instead.
+    on_event(...)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_api.py::test_create_user_returns_201 - AssertionError: assert 500 == 201
+FAILED tests/test_api.py::test_delete_user_missing_returns_404 - AssertionError: assert 200 == 404
+======================== 2 failed, 60 passed, 5 warnings in 4.87s =======================

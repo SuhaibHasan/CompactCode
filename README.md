@@ -7,8 +7,10 @@ tools and CLI surface that turn that framework into an agent you can point
 at a real codebase.
 
 **Status: early.** File-editing tools (`read_file`, `write_file`,
-`apply_patch`, `run_command`) are the first layer added on top of the
-framework — see [Build sequence](#build-sequence) for what's next.
+`apply_patch`, `run_command`) and a context optimizer that compresses
+oversized tool output before it reaches the model are the two layers
+added on top of the framework so far — see [Build sequence](#build-sequence)
+for what's next.
 
 ## Why agentmeshai as the foundation
 
@@ -24,8 +26,13 @@ framework — see [Build sequence](#build-sequence) for what's next.
   agent has ceilings on cost, step count, and wall-clock time, checked
   before each call, so spend is bounded by what is already in flight.
 
-agentmeshai keeps its dependency footprint minimal: the `anthropic` SDK
-plus the Python standard library.
+The upstream `agentmeshai` framework kept its dependency footprint to just
+the `anthropic` SDK plus the standard library. Wiring the context optimizer
+directly into `agent.py` (rather than behind a lazy, optional import)
+ends that: `tiktoken`, `pydantic`, and `rapidfuzz` — the vendored
+`context_optimizer` package's own dependencies — are now hard requirements
+of this repo, needed to even import `agentmeshai.agent`, whether or not a
+given run configures a `ContextOptimizer`.
 
 ## What works
 
@@ -54,6 +61,13 @@ plus the Python standard library.
   output-truncated), registered through the same `ToolRegistry` as any
   other tool.
   → [`docs/tools.md`](docs/tools.md)
+- **Context optimizer** — compresses oversized tool-result text (pytest
+  output, stack traces) before it reaches the model, toggleable per run,
+  with one JSONL metrics line per tool call and full replay-safety —
+  including the LLM-fallback compression path, which is itself recorded
+  and replayed rather than ever re-invoked live. Vendored from
+  [CompactAI](https://github.com/SuhaibHasan/CompactAI).
+  → [`docs/context-optimizer.md`](docs/context-optimizer.md)
 
 ## Documentation
 
@@ -73,7 +87,12 @@ tests as the checkpoint before the next step depends on it:
   (see its `AUDIT.md`).
 - **Step 1 — File-editing tools.** Done — `read_file`, `write_file`,
   `apply_patch`, `run_command`.
-- **Step 2 — Context optimizer.** Not started.
+- **Step 2 — Context optimizer.** Done — wired into the agent loop as a
+  toggleable, replay-safe pass-through layer for tool results, vendored
+  from the upstream [CompactAI](https://github.com/SuhaibHasan/CompactAI)
+  repo. The one thing not yet done: a manual real-API benchmark run
+  (optimizer on vs. off, real repo, real task) — needs a live
+  `ANTHROPIC_API_KEY`, which this environment doesn't have configured.
 - **Step 3 — Model router.** Not started.
 - **Step 4-7 — Coding agent modes** (`agent do`, `agent scan`, `agent fix`,
   `agent chat`). Not started.
@@ -110,6 +129,18 @@ Known and deliberate, so you can judge whether this fits:
   hash-based conflict check is independent of it), but a repeated
   `read_file` on the same path could still serve stale content within the
   cache's TTL.
+- **The context optimizer's dependencies are not lazy.** `agent.py` imports
+  `context_optimizer` at module load time (for cache-control placement,
+  used regardless of whether a run configures a `ContextOptimizer`), so
+  `tiktoken`, `pydantic`, and `rapidfuzz` are required just to import
+  `agentmeshai.agent` — unlike the Anthropic client, which is constructed
+  lazily so importing the module never needs credentials.
+- **Replaying a run recorded with the optimizer on requires configuring
+  one for the replay too** (any `ContextOptimizer`, its `client`/`metrics_path`
+  don't need to match). Recorded compression events are looked up only
+  when `Agent.context_optimizer` is set; see
+  [`docs/context-optimizer.md`](docs/context-optimizer.md) for what
+  happens on a mismatch in either direction.
 
 ## Installing
 

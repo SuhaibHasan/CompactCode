@@ -1,0 +1,56 @@
+{
+  "system": "You are a coding agent working in the ProdSupportBuddy repository (a RAG-powered production-support assistant). You have access to a run_command tool that executes a shell command and returns its combined stdout/stderr.",
+  "tools": [
+    {
+      "name": "run_command",
+      "description": "Execute a shell command in the repository's working directory and return its combined stdout/stderr.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "The shell command to run."
+          }
+        },
+        "required": [
+          "command"
+        ]
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Run `pytest tests/unit/test_rate_limit.py tests/unit/test_api_main.py -v` and tell me: how many tests passed, and is there anything here blocking a merge?"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_01",
+          "name": "run_command",
+          "input": {
+            "command": "pytest tests/unit/test_rate_limit.py tests/unit/test_api_main.py -v"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01",
+          "content": "============================= test session starts ==============================\nplatform linux -- Python 3.11.15, pytest-9.1.1, pluggy-1.6.0 -- /home/user/prodsupportbuddy/.venv/bin/python\ncachedir: .pytest_cache\nrootdir: /home/user/prodsupportbuddy\nconfigfile: pyproject.toml\nplugins: anyio-4.14.2, asyncio-1.4.0, langsmith-0.10.15\nasyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function\ncollecting ... collected 21 items\n\ntests/unit/test_rate_limit.py::test_allows_requests_under_the_limit PASSED [  4%]\ntests/unit/test_rate_limit.py::test_rejects_the_request_beyond_the_limit PASSED [  9%]\ntests/unit/test_rate_limit.py::test_sessions_are_rate_limited_independently PASSED [ 14%]\ntests/unit/test_rate_limit.py::test_requests_outside_the_window_are_evicted_and_free_up_capacity PASSED [ 19%]\ntests/unit/test_rate_limit.py::test_fails_open_when_redis_is_unreachable PASSED [ 23%]\ntests/unit/test_api_main.py::test_chat_streams_session_tokens_citations_and_done PASSED [ 28%]\ntests/unit/test_api_main.py::test_chat_generates_a_session_id_when_none_supplied PASSED [ 33%]\ntests/unit/test_api_main.py::test_chat_passes_filters_through_to_the_pipeline PASSED [ 38%]\ntests/unit/test_api_main.py::test_chat_rejects_the_11th_request_within_a_minute PASSED [ 42%]\ntests/unit/test_api_main.py::test_health_reports_ok_when_every_service_responds PASSED [ 47%]\ntests/unit/test_api_main.py::test_health_reports_degraded_when_one_service_fails PASSED [ 52%]\ntests/unit/test_api_main.py::test_health_reports_degraded_instead_of_500_when_a_dependency_cannot_even_be_constructed PASSED [ 57%]\ntests/unit/test_api_main.py::test_health_reports_wiki_index_missing_as_degraded PASSED [ 61%]\ntests/unit/test_api_main.py::test_health_reports_scheduler_not_running_as_degraded PASSED [ 66%]\ntests/unit/test_api_main.py::test_ingest_schedules_a_background_task_and_returns_202 PASSED [ 71%]\ntests/unit/test_api_main.py::test_ingest_requires_path_for_local_source PASSED [ 76%]\ntests/unit/test_api_main.py::test_graph_explore_returns_nodes_and_edges PASSED [ 80%]\ntests/unit/test_api_main.py::test_lifespan_creates_wiki_index_and_starts_invalidation_scheduler PASSED [ 85%]\ntests/unit/test_api_main.py::test_lifespan_starts_up_even_if_the_wiki_index_cannot_be_created PASSED [ 90%]\ntests/unit/test_api_main.py::test_get_rag_pipeline_omits_a_retriever_that_fails_to_construct PASSED [ 95%]\ntests/unit/test_api_main.py::test_get_rag_pipeline_falls_back_to_passthrough_reranker PASSED [100%]\n\n=============================== warnings summary ===============================\n.venv/lib/python3.11/site-packages/fastapi/testclient.py:1\n  /home/user/prodsupportbuddy/.venv/lib/python3.11/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.\n    from starlette.testclient import TestClient as TestClient  # noqa\n\n-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n======================== 21 passed, 1 warning in 7.48s =========================\n"
+        }
+      ]
+    }
+  ],
+  "task_success_criteria": "The agent reports exactly 21 passed, 0 failed, and states nothing here blocks a merge. Noting the single StarletteDeprecationWarning (httpx vs httpx2) is optional and should not be reported as a failure or a blocker."
+}
