@@ -7,9 +7,10 @@ tools and CLI surface that turn that framework into an agent you can point
 at a real codebase.
 
 **Status: early.** File-editing tools (`read_file`, `write_file`,
-`apply_patch`, `run_command`) and a context optimizer that compresses
-oversized tool output before it reaches the model are the two layers
-added on top of the framework so far — see [Build sequence](#build-sequence)
+`apply_patch`, `run_command`), a context optimizer that compresses
+oversized tool output before it reaches the model, and a model router
+that chooses which provider handles each call are the three layers added
+on top of the framework so far — see [Build sequence](#build-sequence)
 for what's next.
 
 ## Why agentmeshai as the foundation
@@ -68,6 +69,14 @@ given run configures a `ContextOptimizer`.
   and replayed rather than ever re-invoked live. Vendored from
   [CompactAI](https://github.com/SuhaibHasan/CompactAI).
   → [`docs/context-optimizer.md`](docs/context-optimizer.md)
+- **Model router** — config-driven default model and enabled providers,
+  a per-run manual override, and a hard refusal (never a silent fallback)
+  for any provider marked as needing an explicit opt-in — DeepSeek in the
+  example settings, but the mechanism applies to any non-US-hosted
+  provider. Thin, uniform provider adapters (Anthropic; an OpenAI-
+  compatible one real-world OpenAI and DeepSeek both fit) mean the agent
+  loop never knows which provider actually answered a call.
+  → [`docs/router.md`](docs/router.md)
 
 ## Documentation
 
@@ -94,7 +103,13 @@ tests as the checkpoint before the next step depends on it:
   94.9% fewer tokens, 88.9% lower cost, same outcome — read that file's
   caveats before citing the number, it's one run, not a validated
   benchmark.
-- **Step 3 — Model router.** Not started.
+- **Step 3 — Model router.** Done — config-driven default model and
+  enabled providers, a per-run manual override
+  (`AgentConfig.model_override`), and a hard refusal for non-US-hosted
+  providers without opt-in. Anthropic and OpenAI-compatible adapters
+  (real request/response translation, unit-tested against a fake
+  transport — no real OpenAI/DeepSeek key available to verify against
+  the actual services yet).
 - **Step 4-7 — Coding agent modes** (`agent do`, `agent scan`, `agent fix`,
   `agent chat`). Not started.
 
@@ -142,6 +157,19 @@ Known and deliberate, so you can judge whether this fits:
   when `Agent.context_optimizer` is set; see
   [`docs/context-optimizer.md`](docs/context-optimizer.md) for what
   happens on a mismatch in either direction.
+- **`OpenAICompatibleAdapter` (the router's OpenAI/DeepSeek adapter) has
+  never made a real network call.** Its wire-format translation is
+  unit-tested against canned request/response shapes and a fake HTTP
+  transport, not against the actual OpenAI or DeepSeek services — no key
+  for either was available to verify against. Treat it as unverified
+  against real-world API responses until it has been.
+- **No cross-provider retry or fallback in the router.** A failed call to
+  one provider is not automatically retried against another — that would
+  silently change which provider "the router chose" without saying so.
+- **With a router configured, `AgentConfig.model` is ignored entirely** —
+  only the router's own default and `AgentConfig.model_override` decide
+  the model. Easy to miss if a caller expects `config.model` to still
+  matter once routing is turned on; see [`docs/router.md`](docs/router.md).
 
 ## Installing
 

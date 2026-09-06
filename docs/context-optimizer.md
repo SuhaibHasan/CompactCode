@@ -96,7 +96,7 @@ Every `compress()` call — whether or not it actually compressed anything —
 appends one JSON line to `metrics_path` (when one is configured):
 
 ```json
-{"timestamp": 1741200000.0, "run_id": "…", "tool_name": "run_tests", "log_type": "pytest", "tokens_before": 4200, "tokens_after": 310, "compressed": true}
+{"kind": "tool_compression", "timestamp": 1741200000.0, "run_id": "…", "tool_name": "run_tests", "log_type": "pytest", "tokens_before": 4200, "tokens_after": 310, "compressed": true}
 ```
 
 This is deliberately a separate, simpler file from CompactAI's own SQLite
@@ -105,6 +105,11 @@ that module. `tool_name` is the one thing CompactAI's own telemetry
 cannot record (it operates on Anthropic message shapes, with no concept
 of *this* framework's tool registry), which is exactly what makes a
 run-level, per-tool breakdown possible here.
+
+`kind: "tool_compression"` distinguishes these lines from the
+`kind: "model_call"` lines a [`ModelRouter`](router.md) writes to the same
+file when both are configured with the same `metrics_path` — one
+run-level file, two independent things logging to it.
 
 ## Known limitations
 

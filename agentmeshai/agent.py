@@ -41,6 +41,7 @@ from .event_log import (
     ReplayMismatchError,
     hash_input,
 )
+from .router import ModelRouter, normalize_anthropic_response
 from .guardrails import (
     ApprovalManager,
     ApprovalRequiredError,
@@ -103,6 +104,7 @@ class Agent:
         extra_request_params: Optional[dict[str, Any]] = None,
         approval_manager: Optional[ApprovalManager] = None,
         context_optimizer: Optional[ContextOptimizer] = None,
+        router: Optional[ModelRouter] = None,
         time_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -136,6 +138,15 @@ class Agent:
                 means every tool result goes to the model untouched — this
                 is a per-run, constructor-level toggle, never a hardcoded
                 behavior.
+            router: Chooses which provider/model handles each model call,
+                enforcing enabled/disabled providers and non-US-hosted
+                opt-in gates. Omitted (the default) means this agent talks
+                directly to its own ``client`` exactly as it would with no
+                router at all — ``config.model`` decides the model, and
+                ``config.model_override`` is ignored. With a router set,
+                ``config.model`` is not consulted; the router's own
+                default (or ``config.model_override``, to force a specific
+                model for this run) decides instead.
             time_fn: Monotonic clock, injectable for tests.
             sleep_fn: Sleep used for tool retry backoff, injectable for tests.
         """
@@ -158,6 +169,7 @@ class Agent:
         )
         self.approval_manager = approval_manager
         self.context_optimizer = context_optimizer
+        self.router = router
 
         self._client = client
         self._time_fn = time_fn
@@ -519,8 +531,18 @@ class Agent:
             request_messages = place_cache_control(messages)
             request_system = place_system_cache_control(request_system)
 
+        # With a router configured, config.model is not consulted at all —
+        # the router's own default (or this run's model_override) decides,
+        # so routing can be turned on for an agent without touching its
+        # AgentConfig. Without one, model is exactly what it always was.
+        effective_model = (
+            self.router.resolve_model(self.config.model_override)
+            if self.router is not None
+            else self.config.model
+        )
+
         request: dict[str, Any] = {
-            "model": self.config.model,
+            "model": effective_model,
             "max_tokens": self.max_tokens,
             "system": request_system,
             "messages": request_messages,
@@ -539,7 +561,7 @@ class Agent:
             EventType.LLM_CALL,
             {
                 "phase": "request",
-                "model": self.config.model,
+                "model": effective_model,
                 "request_hash": input_hash,
                 "message_count": len(messages),
             },
@@ -547,11 +569,26 @@ class Agent:
         )
 
         if replay is not None:
+            # Replay never touches a router either: the recorded response
+            # is served back as-is, regardless of which provider or model
+            # originally produced it.
             response = replay.get_recorded_response(
                 EventType.LLM_CALL, input_hash
             )
+        elif self.router is not None:
+            response = self.router.call(
+                model=effective_model,
+                max_tokens=self.max_tokens,
+                system=request_system,
+                messages=request_messages,
+                tools=tools if tools else None,
+                run_id=state.run_id,
+                extra=self.extra_request_params,
+            )
         else:
-            response = _normalize_response(self.client.messages.create(**request))
+            response = normalize_anthropic_response(
+                self.client.messages.create(**request)
+            )
 
         usage = response.get("usage") or {}
         response_event = self._log(
@@ -559,7 +596,7 @@ class Agent:
             EventType.LLM_CALL,
             {
                 "phase": "response",
-                "model": self.config.model,
+                "model": effective_model,
                 "input_hash": input_hash,
                 "response": response,
                 "input_tokens": usage.get("input_tokens", 0),
@@ -963,72 +1000,9 @@ class Agent:
 # Response handling
 # --------------------------------------------------------------------------
 
-
-def _normalize_response(response: Any) -> dict[str, Any]:
-    """Reduce an SDK response to the plain dict the loop and replay share.
-
-    Blocks the loop acts on (``text``, ``tool_use``) are kept in full.
-    ``thinking`` and ``redacted_thinking`` blocks are kept too, verbatim —
-    the API requires them echoed back byte-for-byte on the next request to
-    the same model when extended or adaptive thinking is enabled; silently
-    dropping them here would build a malformed history the moment a caller
-    turns thinking on via ``extra_request_params``. Anything else the model
-    returns (server-tool blocks) is dropped rather than guessed at.
-
-    Args:
-        response: A Messages API response object.
-
-    Returns:
-        A JSON-safe dict with ``content``, ``stop_reason``, ``stop_details``
-        (``{"category": ..., "explanation": ...}`` when the model refused,
-        else ``None``), ``model``, and ``usage``.
-    """
-    content: list[dict[str, Any]] = []
-    for block in getattr(response, "content", []) or []:
-        block_type = getattr(block, "type", None)
-        if block_type == "text":
-            content.append({"type": "text", "text": block.text})
-        elif block_type == "tool_use":
-            content.append(
-                {
-                    "type": "tool_use",
-                    "id": block.id,
-                    "name": block.name,
-                    "input": dict(block.input or {}),
-                }
-            )
-        elif block_type == "thinking":
-            # Preserved exactly as received — this text and signature must
-            # round-trip unchanged, not be reconstructed from parts.
-            content.append(
-                {
-                    "type": "thinking",
-                    "thinking": block.thinking,
-                    "signature": block.signature,
-                }
-            )
-        elif block_type == "redacted_thinking":
-            content.append({"type": "redacted_thinking", "data": block.data})
-
-    usage = getattr(response, "usage", None)
-    stop_details = getattr(response, "stop_details", None)
-    return {
-        "content": content,
-        "stop_reason": getattr(response, "stop_reason", None),
-        "stop_details": (
-            {
-                "category": getattr(stop_details, "category", None),
-                "explanation": getattr(stop_details, "explanation", None),
-            }
-            if stop_details is not None
-            else None
-        ),
-        "model": getattr(response, "model", None),
-        "usage": {
-            "input_tokens": getattr(usage, "input_tokens", 0) if usage else 0,
-            "output_tokens": getattr(usage, "output_tokens", 0) if usage else 0,
-        },
-    }
+# Response normalization now lives in .router (normalize_anthropic_response,
+# imported above): every provider adapter targets that same canonical
+# shape, so it belongs where the other adapters do, not duplicated here.
 
 
 def _text_of(response: dict[str, Any]) -> str:

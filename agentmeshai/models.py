@@ -117,6 +117,12 @@ class AgentConfig:
             seconds, before the agent is halted.
         requires_approval_for: Names of tools that require an explicit
             approval gate before execution.
+        model_override: Forces a specific model for this run when a
+            :class:`~agentmeshai.router.ModelRouter` is configured on the
+            agent, regardless of the router's own default. Ignored when no
+            router is set — ``model`` alone decides the model in that case,
+            exactly as before routing existed. ``None`` defers to the
+            router's default.
     """
 
     name: str
@@ -126,6 +132,7 @@ class AgentConfig:
     max_cost_usd: float
     max_wall_clock_seconds: float
     requires_approval_for: list[str]
+    model_override: Optional[str] = None
 
 
 class RunStatus(Enum):

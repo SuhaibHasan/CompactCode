@@ -20,6 +20,7 @@ For end-to-end runnable programs, see [`../examples/`](../examples/).
 | [`orchestrator.md`](orchestrator.md) | `agentmeshai.orchestrator` | Multi-agent DAGs: dependency graphs, concurrent waves, a global budget on top of per-agent ones, orchestration-level replay and resume |
 | [`tools.md`](tools.md) | `agentmeshai.tools` | `read_file`, `write_file`, `apply_patch` (hash-checked conflict detection), `run_command` (sandboxed, timeout-enforced, output-truncated) |
 | [`context-optimizer.md`](context-optimizer.md) | `agentmeshai.context_compression` | Compresses oversized tool results before they reach the model, toggleable per run, replay-safe (including the LLM-fallback path), one JSONL metrics line per tool call |
+| [`router.md`](router.md) | `agentmeshai.router` | Config-driven provider/model selection per call, manual override, a hard refusal (never a silent fallback) for non-US-hosted providers without opt-in, thin uniform provider adapters (Anthropic, OpenAI-compatible), one JSONL metrics line per call |
 
 ## Reading order
 
@@ -37,9 +38,12 @@ If you're new to the repo:
 5. **`tools.md`** — the first thing built *on* the framework rather than
    part of it: ordinary tools registered through `registry.md`'s
    `ToolRegistry`, nothing more.
-6. **`context-optimizer.md`** — last, because it touches `agent.md`'s loop
+6. **`context-optimizer.md`** — because it touches `agent.md`'s loop
    (compression) and `event-log.md`'s replay (the `CONTEXT_COMPRESSION`
    event) at once; read those two first.
+7. **`router.md`** — last; independent of the optimizer (the two only
+   meet by optionally sharing a metrics file), but still sits in
+   `agent.md`'s loop, so read that first.
 
 ## Module layout
 
@@ -52,6 +56,7 @@ agentmeshai/
   agent.py           # Agent — the single-agent loop
   orchestrator.py     # Orchestrator, TaskNode — the multi-agent DAG
   context_compression.py  # ContextOptimizer — wires context_optimizer into the loop, replay-safely
+  router.py           # ModelRouter, RouterSettings, ProviderAdapter, AnthropicAdapter, OpenAICompatibleAdapter
   tools/
     filesystem.py     # FileEditingTools — read_file, write_file, apply_patch
     shell.py           # CommandRunner — run_command

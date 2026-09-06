@@ -27,6 +27,7 @@ from .event_log import EventLog, PathLike
 from .guardrails import ApprovalManager, BudgetExceededError, BudgetGuard
 from .models import AgentConfig, Event, EventType, RunState, RunStatus
 from .registry import ToolRegistry
+from .router import ModelRouter
 
 __all__ = [
     "CycleError",
@@ -136,6 +137,7 @@ class Orchestrator:
         client: Any = None,
         approval_manager: Optional[ApprovalManager] = None,
         context_optimizer: Optional[ContextOptimizer] = None,
+        router: Optional[ModelRouter] = None,
         max_workers: Optional[int] = None,
         event_log_path: Optional[PathLike] = None,
         time_fn: Callable[[], float] = time.monotonic,
@@ -148,7 +150,8 @@ class Orchestrator:
             agent_factory: Builds the agent for a node. The default builds a
                 standard :class:`~agentmeshai.agent.Agent` from the node's
                 config; override to inject clients, caches, or allowlists.
-            client: Anthropic client handed to the default factory.
+            client: Anthropic client handed to the default factory. Ignored
+                by a node that ends up routed (see ``router``).
             approval_manager: Shared across every node, so one queue holds
                 every paused call in the orchestration.
             context_optimizer: Shared across every node built by the
@@ -156,6 +159,11 @@ class Orchestrator:
                 node's tool-result compressions. Omitted (the default)
                 means no node in this orchestration compresses tool
                 results.
+            router: Shared across every node built by the default factory,
+                so one router's settings (and, if configured, one metrics
+                file) govern every node's model choice. Omitted (the
+                default) means every node talks directly to ``client``,
+                exactly as before routing existed.
             max_workers: Thread pool size. Defaults to the number of nodes
                 that can run at once.
             event_log_path: JSONL file for the shared log.
@@ -165,6 +173,7 @@ class Orchestrator:
         self.budget_guard = budget_guard or BudgetGuard()
         self.approval_manager = approval_manager
         self.context_optimizer = context_optimizer
+        self.router = router
         self.max_workers = max_workers
         self.event_log_path = event_log_path
         self._agent_factory = agent_factory
@@ -562,6 +571,7 @@ class Orchestrator:
             client=self._client,
             approval_manager=self.approval_manager,
             context_optimizer=self.context_optimizer,
+            router=self.router,
         )
 
     @staticmethod

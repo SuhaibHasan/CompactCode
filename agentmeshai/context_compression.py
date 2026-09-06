@@ -225,6 +225,7 @@ class ContextOptimizer:
         if self.metrics_path is None:
             return
         record = {
+            "kind": "tool_compression",
             "timestamp": time.time(),
             "run_id": run_id,
             "tool_name": tool_name,
