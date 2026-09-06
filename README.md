@@ -9,8 +9,9 @@ at a real codebase.
 **Status: early.** File-editing tools (`read_file`, `write_file`,
 `apply_patch`, `run_command`), a context optimizer that compresses
 oversized tool output before it reaches the model, a model router that
-chooses which provider handles each call, and the first CLI command
-(`agent do "<task>"`) built on all three, are what's here so far — see
+chooses which provider handles each call, and two CLI commands built on
+all three — `agent do "<task>"` (single-agent) and `agent scan [path]`
+(a parallel task-graph code review) — are what's here so far. See
 [Build sequence](#build-sequence) for what's next.
 
 ```bash
@@ -89,6 +90,16 @@ given run configures a `ContextOptimizer`.
   estimated cost. A hit budget is reported plainly, never silently
   exceeded or dressed up as success.
   → [`docs/task-mode.md`](docs/task-mode.md)
+- **Scan mode** — the `agent scan [path]` CLI command: a hand-wired
+  scan/aggregate/report task graph over `Orchestrator` (not the
+  single-agent loop — reviewing N independent files is genuinely
+  parallel work), scan nodes that are read-only *by construction*
+  (only `read_file` is ever registered for them, not just prompted not
+  to touch anything else), Python-assigned finding ids so
+  `findings.json` is always internally consistent, and compression
+  stats reported first and prominently — this is the highest-token-
+  volume mode in the repo.
+  → [`docs/scan-mode.md`](docs/scan-mode.md)
 
 ## Documentation
 
@@ -128,8 +139,13 @@ tests as the checkpoint before the next step depends on it:
   CLI) and Step 3's router (opt-in via `--router-settings`), and a
   completion summary (files changed, commands run, tokens, estimated
   cost) that reports a hit budget plainly rather than continuing past it.
-- **Step 5-7 — Coding agent modes** (`agent scan`, `agent fix`,
-  `agent chat`). Not started.
+- **Step 5 — Coding agent: scan mode.** Done — `agent scan [path]`, a
+  hand-wired scan/aggregate/report task graph over `Orchestrator`
+  (parallel scan nodes, read-only by construction), Python-assigned
+  finding ids, `findings.json` for a later fix step, and compression
+  stats reported first and prominently in the CLI output.
+- **Step 6-7 — Coding agent modes** (`agent fix`, `agent chat`). Not
+  started.
 
 ## Limitations
 
@@ -198,6 +214,21 @@ Known and deliberate, so you can judge whether this fits:
   default, not a change to the framework's own neutrality (`Agent`'s own
   `context_optimizer` constructor argument still defaults to `None`/off).
   `--no-optimize` opts back out per invocation.
+- **Scan mode is LLM judgment, not static analysis.** It reports what
+  the model notices when asked to review a file — real and useful, but
+  neither exhaustive nor sound the way a linter or SAST tool would be.
+- **The optimizer's built-in compressors don't know source code.** They
+  recognize `pytest`/`stacktrace`-shaped text; a scanned source file
+  almost always classifies as `"unknown"` and only actually compresses
+  if the optimizer has an LLM-fallback `client` configured — otherwise
+  it's counted (correctly, as "0% reduction") but not shrunk. See
+  [`docs/scan-mode.md`](docs/scan-mode.md).
+- **A scan's report-node prose can cosmetically differ from
+  `findings.json`'s ids.** Ids in `findings.json` are reassigned by
+  Python after the aggregate node runs, for consistency even if the
+  model's own ids were malformed; the report node's prose reflects
+  whatever ids the aggregate node itself wrote. `findings.json` is
+  always the authoritative machine-readable output.
 
 ## Installing
 
