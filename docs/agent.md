@@ -1,0 +1,235 @@
+# `Agent` — the single-agent loop
+
+`agentmeshai.agent.Agent` is where the other modules meet: it drives a
+conversation with the model, resolves tool calls through the registry,
+cache, and executor, and submits to the guards before every step.
+Everything it does is recorded to an `EventLog`, and that recording is
+enough to replay the whole run without a single real call.
+
+## Construction
+
+```python
+from agentmeshai.agent import Agent
+from agentmeshai.models import AgentConfig
+
+config = AgentConfig(
+    name="researcher",
+    model="claude-opus-5",
+    system_prompt="You are a diligent researcher.",
+    max_steps=10,
+    max_cost_usd=1.50,               # any of these three may be None
+    max_wall_clock_seconds=300.0,    # ("unlimited" — see max_iterations below)
+    requires_approval_for=["send_email"],  # tool names gated behind approval
+)
+
+agent = Agent(
+    config,
+    tool_registry,
+    client=None,                 # lazily builds anthropic.Anthropic() on first use if omitted
+    allowed_tools=None,          # None = every registered tool is permitted
+    cache=None,                  # a fresh ToolCache() if omitted
+    event_log_path="runs/run.jsonl",
+    max_tokens=16_000,           # DEFAULT_MAX_TOKENS
+    max_iterations=50,           # DEFAULT_MAX_ITERATIONS — see below
+    extra_request_params=None,   # merged into every request; opt into `thinking`, etc. here
+    approval_manager=None,       # shared ApprovalManager, if you have one
+)
+```
+
+`extra_request_params` is the intentional escape hatch for anything the
+framework doesn't have an opinion about — `thinking`, `output_config`, and
+so on — merged into every `messages.create(...)` call. This is also how you
+opt into extended/adaptive thinking; see the note on thinking blocks below.
+
+### `max_iterations`: a structural backstop, not a budget
+
+`max_steps` / `max_cost_usd` / `max_wall_clock_seconds` can all be `None`
+("unlimited"). `max_iterations` (default 50) cannot be disabled — it's a
+hard ceiling on model calls in one run, checked *before* the budget check
+on every iteration, so a config with every ceiling unset still terminates
+against a model that keeps requesting tools. If it trips, the run ends the
+same way a budget breach does: `status=BUDGET_EXCEEDED`, with
+`event.payload["limit"] == "iterations"`.
+
+## `run()`
+
+```python
+state = agent.run(goal, run_id=None, *, replay_from=None, event_log=None)
+```
+
+Returns a `RunState` — never raises for an ordinary halt. A run stopped by
+a guard comes back as a well-formed state (`BUDGET_EXCEEDED`, `FAILED`, or
+`WAITING_APPROVAL`), not an exception; the only things that propagate are
+`ReplayDivergenceError` / `ReplayMismatchError` (see [Replay](#replay)) and
+genuinely unexpected exceptions, which are still caught and recorded as
+`AGENT_ERROR` → `FAILED` rather than crashing the caller.
+
+### What happens on every iteration
+
+1. **Budget check.** `self.budget_guard.check(...)` against *this run's own*
+   accumulated cost (not the log's total — see the note on shared logs
+   below). On `BudgetExceededError`, its `.event_type` and `.to_payload()`
+   are logged verbatim and the run ends with `status=BUDGET_EXCEEDED`.
+2. **`LLM_CALL` (request), then the call, then `LLM_CALL` (response).**
+   Logged before *and* after, so a crash mid-flight still leaves a trace of
+   what was attempted. The response is priced automatically by the log's
+   `CostTracker` and the cost is added to the run's own running total.
+3. If the response's `stop_reason != "tool_use"`, the run completes:
+   `state.final_answer` is set, `AGENT_COMPLETE` is logged, done.
+4. Otherwise, for each `tool_use` block in the response:
+   - `PermissionGuard.check(tool_name)` — on denial, `PERMISSION_DENIED` is
+     logged and the run ends `FAILED`.
+   - `TOOL_CALL` is logged.
+   - The tool is resolved: cache first (unless the tool is gated — a cache
+     hit must never stand in for a real approval), then
+     `SafeToolExecutor.execute(...)`.
+   - If the result is `requires_approval(result)`, an
+     `ApprovalRequiredError` is built from it, `APPROVAL_REQUESTED` is
+     logged, the request is enqueued on the `approval_manager` (if one was
+     given), and **the run returns immediately** — `status=WAITING_APPROVAL`,
+     nothing further executes.
+   - Otherwise `TOOL_RESULT` is logged and the result is fed back into the
+     conversation.
+5. Loop back to step 1.
+
+A minimal run's event sequence looks like:
+
+```
+AGENT_START -> LLM_CALL(request) -> LLM_CALL(response) -> AGENT_COMPLETE
+```
+
+One with a tool call in between:
+
+```
+AGENT_START -> LLM_CALL x2 -> TOOL_CALL -> TOOL_RESULT -> LLM_CALL x2 -> AGENT_COMPLETE
+```
+
+### Thinking blocks
+
+If you enable thinking via `extra_request_params={"thinking": {"type": "adaptive"}}`,
+`Agent` preserves `thinking` / `redacted_thinking` blocks byte-for-byte
+across turns — the API requires them echoed back unchanged to the same
+model. This is handled for you; nothing extra to opt into beyond turning
+thinking on in `extra_request_params`.
+
+### Model refusals
+
+If a response's `stop_reason == "refusal"`, the run does **not** complete
+successfully — a refusal is not a normal completion, and reporting it as
+one (with whatever, possibly empty, text came back) would tell a caller
+checking `.status` that the run succeeded when the model actually declined.
+Instead:
+
+```python
+state = agent.run("do something the model declines")
+
+state.status              # RunStatus.FAILED
+state.final_answer        # None — never silently set to "" or partial text
+state.events[-1].type     # EventType.MODEL_REFUSED
+state.events[-1].payload  # {"steps": ..., "stop_details": {"category": ..., "explanation": ...} | None}
+```
+
+`stop_details` (category and explanation, when the API includes them) is
+carried through unchanged; it's `None` when the response didn't set one.
+A tool call that succeeded *before* the refusal still shows up as an
+ordinary `TOOL_RESULT` in the event log — only the turn that refused is
+treated specially.
+
+## Pausing and resuming
+
+A run that hits a gated tool returns with `status=WAITING_APPROVAL` and the
+tool **never executed**. Resolve it with `agent.resume(...)`:
+
+```python
+resumed = agent.resume(
+    paused_state,
+    approved=True,             # or False
+    resolver_note="looks fine",
+    approval_manager=None,     # defaults to the agent's own
+    event_log=None,            # supply a shared log if one is already in use
+)
+```
+
+`resume()` raises `ValueError` if `run_state.status is not WAITING_APPROVAL`
+— there's nothing to resume otherwise.
+
+**The conversation is rebuilt from `run_state.events`, not held in memory
+between calls.** This is deliberate: it means a paused run can be resumed
+by a *different process* than the one that paused it, as long as that
+process has the run's events — including after a reload from a JSONL
+recording:
+
+```python
+from agentmeshai.event_log import EventLog
+
+reloaded = EventLog.from_jsonl("runs/run.jsonl")
+paused_state.events = reloaded.get_events(paused_state.run_id)
+agent.resume(paused_state, approved=True)   # works — the whole conversation
+                                             # comes from the events, not memory
+```
+
+If `approved=False`, the gated tool still never runs. Instead a **failed
+tool result** naming the tool and the reviewer's note is fed back to the
+model — the run continues rather than dying, so the model can explain why
+it can't proceed or route around the refusal with a different tool. Both
+grants and denials are logged as `TOOL_RESULT` (yes, even denials) so a
+later `resume()` reconstructing the conversation always finds a matching
+result for every `tool_use` — an unanswered `tool_use` is a request the
+API rejects outright.
+
+Approving one gated call does not open the gate generally: if the model
+requests the same tool again later in the same run, it pauses again.
+
+## Replay
+
+```python
+state = agent.run(goal, replay_from="runs/run-a.jsonl")
+```
+
+Every model and tool call in the run is served from the recording via a
+`ReplayLog` — the run reproduces the original's status, final answer,
+event sequence, and cost with **zero** calls to the real client.
+`ReplayDivergenceError` / `ReplayMismatchError` (see
+[`event-log.md`](event-log.md#replay)) propagate straight out of `run()`,
+ahead of the generic exception handler — a diverged replay is a broken
+premise, not an ordinary run outcome, and must never be silently recorded
+as `AGENT_ERROR` and swallowed.
+
+### The replaying `Agent` must be configured identically
+
+The input hash covers the *whole request* — `model`, `max_tokens`,
+`system`, `messages`, `tools`, and anything in `extra_request_params` —
+not just the goal. Two `Agent`s built from the same `AgentConfig` and
+`ToolRegistry` but constructed with a different `max_tokens` (or any other
+request-shaping argument) will build different requests for what looks
+like "the same" call, and replay raises `ReplayMismatchError` — correctly,
+since it genuinely isn't the same recorded call:
+
+```python
+# Recorded with max_tokens=256:
+Agent(config, registry, max_tokens=256, event_log_path=path).run(goal)
+
+# Replaying with the default (16_000) instead of 256 raises
+# ReplayMismatchError on the very first call, even though the goal,
+# config, and registry all look identical:
+Agent(config, registry, client=exploding_client).run(goal, replay_from=path)  # WRONG
+
+# Match every argument that shapes the request:
+Agent(config, registry, client=exploding_client, max_tokens=256).run(goal, replay_from=path)  # correct
+```
+
+This was caught against a genuine recording from the real API, not the
+fake client used in the rest of the test suite — replay strictness doesn't
+distinguish "a meaningful behavioral difference" from "a construction
+argument I forgot to copy," and treats both as a mismatch. That's the
+correct, conservative choice, but it does mean matching the original
+`Agent`'s construction arguments is part of what "the same run" means.
+
+## Running inside an `Orchestrator`
+
+`run()` and `resume()` both accept `event_log=` precisely so multiple
+agents can share one log — this is how `Orchestrator` works, and it's why
+budget accounting is careful to use *the run's own* accumulated cost rather
+than the shared log's grand total: charging one agent for another agent's
+spend would halt it for work it never did. See
+[`orchestrator.md`](orchestrator.md).
