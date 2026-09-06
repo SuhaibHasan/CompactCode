@@ -1,11 +1,12 @@
 """Command-line entry point: the ``agent`` console script.
 
 Thin argument-parsing and formatting layer over
-:func:`agentmeshai.task_mode.run_task` (``agent do``) and
-:func:`agentmeshai.scan_mode.run_scan` (``agent scan``) — nothing here
-decides how a task gets done or a scan gets run; it only turns CLI flags
-into those functions' arguments and their summary dataclasses back into
-readable output.
+:func:`agentmeshai.task_mode.run_task` (``agent do``),
+:func:`agentmeshai.scan_mode.run_scan` (``agent scan``), and
+:func:`agentmeshai.fix_mode.run_fix` (``agent fix``) — nothing here
+decides how a task gets done, a scan gets run, or a fix gets approved; it
+only turns CLI flags into those functions' arguments and their summary
+dataclasses back into readable output.
 """
 
 from __future__ import annotations
@@ -15,6 +16,16 @@ import sys
 from typing import Optional, Sequence
 
 from .context_compression import ContextOptimizer
+from .fix_mode import (
+    DEFAULT_MAX_COST_USD as FIX_DEFAULT_MAX_COST_USD,
+    DEFAULT_MAX_STEPS as FIX_DEFAULT_MAX_STEPS,
+    DEFAULT_MAX_WALL_CLOCK_SECONDS as FIX_DEFAULT_MAX_WALL_CLOCK_SECONDS,
+    Finding,
+    FixSummary,
+    PendingPatch,
+    load_findings,
+    run_fix,
+)
 from .router import ModelRouter, RouterSettings
 from .scan_mode import (
     DEFAULT_MAX_COST_USD as SCAN_DEFAULT_MAX_COST_USD,
@@ -31,7 +42,13 @@ from .task_mode import (
     run_task,
 )
 
-__all__ = ["build_parser", "format_scan_summary", "format_summary", "main"]
+__all__ = [
+    "build_parser",
+    "format_fix_summary",
+    "format_scan_summary",
+    "format_summary",
+    "main",
+]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -42,6 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_do_subcommand(subparsers)
     _add_scan_subcommand(subparsers)
+    _add_fix_subcommand(subparsers)
     return parser
 
 
@@ -325,6 +343,155 @@ def _run_scan(args: argparse.Namespace) -> int:
     return 0 if summary.status == "COMPLETE" else 1
 
 
+# ---------------------------------------------------------------------------
+# `agent fix`
+# ---------------------------------------------------------------------------
+
+
+def _add_fix_subcommand(subparsers: "argparse._SubParsersAction") -> None:
+    parser = subparsers.add_parser(
+        "fix",
+        help="Propose and, on approval, apply a fix for one or more scan findings.",
+    )
+    parser.add_argument(
+        "finding_id",
+        nargs="?",
+        default=None,
+        help="Fix this one finding by id (from findings.json). Omit when using --all.",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Fix every matching finding instead of just one.",
+    )
+    parser.add_argument(
+        "--file",
+        default=None,
+        metavar="PATH",
+        help="With --all, restrict to findings in this one file.",
+    )
+    parser.add_argument(
+        "--findings-json",
+        default="findings.json",
+        metavar="PATH",
+        help="Findings file produced by `agent scan` (default: findings.json).",
+    )
+    parser.add_argument(
+        "--project-root",
+        default=".",
+        help="Directory to sandbox file-editing and shell tools to. "
+        "Default: the current directory.",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Auto-approve every proposed patch without prompting. Use "
+        "with care — this defeats the point of the approval gate.",
+    )
+    parser.add_argument(
+        "--max-cost",
+        type=float,
+        default=None,
+        metavar="USD",
+        help=f"USD budget ceiling per finding (default: {FIX_DEFAULT_MAX_COST_USD}).",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help=f"Reasoning/tool-call step ceiling per finding (default: {FIX_DEFAULT_MAX_STEPS}).",
+    )
+    parser.add_argument(
+        "--max-wall-clock",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Wall-clock time ceiling per finding, in seconds "
+        f"(default: {FIX_DEFAULT_MAX_WALL_CLOCK_SECONDS}).",
+    )
+    _add_router_and_optimizer_args(parser)
+
+
+def _interactive_approve(finding: Finding, pending: PendingPatch) -> bool:
+    """The real approval gate: show the diff and reasoning, ask on stdin."""
+    print(f"\n--- Proposed patch for finding {finding.id} ({finding.severity}) ---")
+    print(f"Finding: {finding.description}")
+    print(f"File: {pending.path}")
+    if pending.reasoning:
+        print(f"Reasoning: {pending.reasoning}")
+    print("Diff:")
+    print(pending.diff)
+    answer = input("Approve this patch? [y/N]: ").strip().lower()
+    return answer in ("y", "yes")
+
+
+def format_fix_summary(summary: FixSummary) -> str:
+    """Render a :class:`~agentmeshai.fix_mode.FixSummary` for humans."""
+    lines = [
+        f"Fixed: {len(summary.fixed)}, Skipped: {len(summary.skipped)}, "
+        f"Failed: {len(summary.failed)}",
+        "",
+    ]
+    for result in summary.results:
+        lines.append(f"[{result.outcome.upper()}] {result.finding_id}: {result.detail}")
+    return "\n".join(lines)
+
+
+def _select_findings(args: argparse.Namespace) -> Optional[list[Finding]]:
+    """Return the findings this invocation targets, or None on a usage error."""
+    findings = load_findings(args.findings_json)
+    if args.all:
+        if args.file is None:
+            return findings
+        return [f for f in findings if f.file == args.file]
+    if args.finding_id:
+        selected = [f for f in findings if f.id == args.finding_id]
+        if not selected:
+            print(
+                f"No finding with id {args.finding_id!r} in {args.findings_json}",
+                file=sys.stderr,
+            )
+            return None
+        return selected
+    print(
+        "Specify a finding id, or --all (optionally with --file).",
+        file=sys.stderr,
+    )
+    return None
+
+
+def _run_fix(args: argparse.Namespace) -> int:
+    findings = _select_findings(args)
+    if findings is None:
+        return 2
+    if not findings:
+        print("No matching findings.")
+        return 0
+
+    budget_kwargs = {}
+    if args.max_cost is not None:
+        budget_kwargs["max_cost_usd"] = args.max_cost
+    if args.max_steps is not None:
+        budget_kwargs["max_steps"] = args.max_steps
+    if args.max_wall_clock is not None:
+        budget_kwargs["max_wall_clock_seconds"] = args.max_wall_clock
+
+    approve_fn = (lambda finding, pending: True) if args.yes else _interactive_approve
+
+    summary = run_fix(
+        findings,
+        args.project_root,
+        approve_fn=approve_fn,
+        router=_router_from_args(args),
+        context_optimizer=_optimizer_from_args(args),
+        model=args.model,
+        event_log_path=args.event_log,
+        **budget_kwargs,
+    )
+    print(format_fix_summary(summary))
+    return 0 if not summary.failed else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Entry point installed as the ``agent`` console script."""
     parser = build_parser()
@@ -333,6 +500,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _run_do(args)
     if args.command == "scan":
         return _run_scan(args)
+    if args.command == "fix":
+        return _run_fix(args)
     parser.error(f"Unknown command: {args.command}")  # pragma: no cover
     return 2  # pragma: no cover
 

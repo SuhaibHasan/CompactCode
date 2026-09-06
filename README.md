@@ -9,9 +9,10 @@ at a real codebase.
 **Status: early.** File-editing tools (`read_file`, `write_file`,
 `apply_patch`, `run_command`), a context optimizer that compresses
 oversized tool output before it reaches the model, a model router that
-chooses which provider handles each call, and two CLI commands built on
-all three — `agent do "<task>"` (single-agent) and `agent scan [path]`
-(a parallel task-graph code review) — are what's here so far. See
+chooses which provider handles each call, and three CLI commands built
+on all three — `agent do "<task>"` (single-agent), `agent scan [path]`
+(a parallel task-graph code review), and `agent fix <finding-id>`
+(approval-gated fixes for what scan found) — are what's here so far. See
 [Build sequence](#build-sequence) for what's next.
 
 ```bash
@@ -100,6 +101,15 @@ given run configures a `ContextOptimizer`.
   stats reported first and prominently — this is the highest-token-
   volume mode in the repo.
   → [`docs/scan-mode.md`](docs/scan-mode.md)
+- **Fix mode** — `agent fix <finding-id>` / `agent fix --all --file <path>`:
+  reads a scan finding, proposes exactly one patch through the same
+  single-agent loop task mode uses, and pauses on the framework's own
+  approval gate — no parallel confirmation mechanism — showing the real
+  diff and the model's reasoning before anything applies. Outcome
+  (fixed/skipped/failed — patch conflict or a test failing afterward are
+  both `failed`, distinctly explained) is computed from the run's own
+  events, not the model's self-report.
+  → [`docs/fix-mode.md`](docs/fix-mode.md)
 
 ## Documentation
 
@@ -144,8 +154,13 @@ tests as the checkpoint before the next step depends on it:
   (parallel scan nodes, read-only by construction), Python-assigned
   finding ids, `findings.json` for a later fix step, and compression
   stats reported first and prominently in the CLI output.
-- **Step 6-7 — Coding agent modes** (`agent fix`, `agent chat`). Not
-  started.
+- **Step 6 — Coding agent: fix flow (approval-gated).** Done —
+  `agent fix <finding-id>` / `agent fix --all --file <path>`, one
+  finding at a time through the single-agent loop, `apply_patch` gated
+  behind the framework's existing approval mechanism (no parallel
+  confirmation logic), outcome (fixed/skipped/failed) computed from the
+  run's own events rather than trusted from the model.
+- **Step 7 — Coding agent: chat mode.** Not started.
 
 ## Limitations
 
@@ -229,6 +244,16 @@ Known and deliberate, so you can judge whether this fits:
   model's own ids were malformed; the report node's prose reflects
   whatever ids the aggregate node itself wrote. `findings.json` is
   always the authoritative machine-readable output.
+- **Fix mode allows exactly one approval decision per finding.** If the
+  model proposes a second patch after the first decision (approved or
+  rejected), that's reported `failed` rather than prompting again —
+  keeps the interactive flow bounded, but a finding that genuinely needs
+  iteration isn't handled by one `agent fix` invocation.
+- **`agent fix --yes` auto-approves every patch without prompting.** A
+  real escape hatch for scripting, not a safe default — it bypasses the
+  entire point of this build step (human review of the exact diff
+  before it applies) and nothing stops it from being used on every
+  finding. Off by default; use deliberately.
 
 ## Installing
 

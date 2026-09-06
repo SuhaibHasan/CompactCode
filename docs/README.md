@@ -23,6 +23,7 @@ For end-to-end runnable programs, see [`../examples/`](../examples/).
 | [`router.md`](router.md) | `agentmeshai.router` | Config-driven provider/model selection per call, manual override, a hard refusal (never a silent fallback) for non-US-hosted providers without opt-in, thin uniform provider adapters (Anthropic, OpenAI-compatible), one JSONL metrics line per call |
 | [`task-mode.md`](task-mode.md) | `agentmeshai.task_mode`, `agentmeshai.cli` | The `agent do "<task>"` CLI command: a sane default budget, Step 1's tools wired to Step 2's optimizer and Step 3's router, and a summary of files changed, commands run, tokens, and cost |
 | [`scan-mode.md`](scan-mode.md) | `agentmeshai.scan_mode` | The `agent scan [path]` CLI command: a hand-wired scan/aggregate/report task graph over `Orchestrator`, read-only scan nodes, Python-assigned finding ids, and `findings.json` for a later fix step |
+| [`fix-mode.md`](fix-mode.md) | `agentmeshai.fix_mode` | The `agent fix <finding-id>` / `agent fix --all --file <path>` CLI commands: one finding at a time through the single-agent loop, `apply_patch` gated behind the framework's own approval mechanism, outcomes (fixed/skipped/failed) computed from the run's own events rather than the model's self-report |
 
 ## Reading order
 
@@ -49,9 +50,12 @@ If you're new to the repo:
 8. **`task-mode.md`** — it's `tools.md`, `context-optimizer.md`, and
    `router.md` wired together behind a CLI command, no new primitive of
    its own.
-9. **`scan-mode.md`** — last; the one place `orchestrator.md`'s task
-   graph, not `agent.md`'s single-agent loop, is what a CLI command
-   actually runs.
+9. **`scan-mode.md`** — the one place `orchestrator.md`'s task graph,
+   not `agent.md`'s single-agent loop, is what a CLI command actually
+   runs.
+10. **`fix-mode.md`** — last; back to the single-agent loop, this time
+    reading `scan-mode.md`'s output and exercising `guardrails.md`'s
+    approval gate for real, end to end.
 
 ## Module layout
 
@@ -67,6 +71,7 @@ agentmeshai/
   router.py           # ModelRouter, RouterSettings, ProviderAdapter, AnthropicAdapter, OpenAICompatibleAdapter
   task_mode.py         # run_task, TaskSummary — the `agent do` engine
   scan_mode.py          # run_scan, Finding, ScanSummary — the `agent scan` engine
+  fix_mode.py           # run_fix, fix_finding, FixSummary — the `agent fix` engine
   cli.py                # argparse entry point installed as the `agent` console script
   tools/
     filesystem.py     # FileEditingTools — read_file, write_file, apply_patch
