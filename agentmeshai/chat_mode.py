@@ -1,0 +1,313 @@
+"""Chat mode: `agent chat` — an interactive, persistent REPL.
+
+Unlike task/scan/fix mode, this is not one run to completion — it is the
+same single-agent loop (:class:`~agentmeshai.agent.Agent`, Step 4's
+engine) wrapped in a session that keeps the conversation going across
+turns. :meth:`~agentmeshai.agent.Agent.run_turn` and
+:meth:`~agentmeshai.agent.Agent.resume_turn` are what make this possible
+without reimplementing the loop here: they operate on a live, in-memory
+message list that persists across calls, rather than ``run``/``resume``'s
+normal one-run-at-a-time, reconstruct-from-events model.
+
+Conversation history is kept in memory only, unless a caller explicitly
+supplies ``event_log_path`` — recording is opt-in, not automatic, exactly
+like every other mode in this repository.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional, Union
+
+from .agent import Agent
+from .context_compression import ContextOptimizer
+from .event_log import EventLog
+from .models import AgentConfig, EventType, RunState, RunStatus
+from .registry import ToolRegistry
+from .router import ModelRouter
+from .tools import register_default_tools
+
+__all__ = [
+    "DEFAULT_MAX_COST_USD",
+    "DEFAULT_MAX_STEPS",
+    "DEFAULT_MAX_WALL_CLOCK_SECONDS",
+    "DEFAULT_MODEL",
+    "ChatSession",
+    "ChatSessionSummary",
+    "PendingChatApproval",
+]
+
+DEFAULT_MODEL = "claude-sonnet-5"
+
+#: Sane defaults for a chat session — generous, since a session may run
+#: many turns; still a hard ceiling, not a substitute for one.
+DEFAULT_MAX_COST_USD = 2.0
+DEFAULT_MAX_STEPS = 30
+DEFAULT_MAX_WALL_CLOCK_SECONDS = 600.0
+
+SYSTEM_PROMPT = (
+    "You are a coding assistant in an interactive chat session with a "
+    "developer. You have read_file, write_file, apply_patch, and "
+    "run_command, sandboxed to the project directory. Conversation "
+    "history persists across turns, so you can refer back to earlier "
+    "exchanges. The developer may redirect or interrupt what you were "
+    "doing at any point — follow their latest message rather than a "
+    "plan from a few turns ago, if the two conflict."
+)
+
+
+@dataclass
+class PendingChatApproval:
+    """A proposed ``apply_patch`` call the session paused on, mid-turn.
+
+    Attributes:
+        tool_use_id: Internal id of the gated call.
+        path: File the patch would modify.
+        diff: The proposed unified-diff patch body.
+        reasoning: The model's own text alongside the gated call, if it
+            included any.
+    """
+
+    tool_use_id: str
+    path: str
+    diff: str
+    reasoning: str
+
+
+@dataclass
+class ChatSessionSummary:
+    """A session's cumulative totals — printed on exit or via ``/cost``.
+
+    Attributes:
+        turns: How many user messages have been sent so far.
+        files_touched: Distinct paths successfully modified via
+            ``write_file``/``apply_patch``, in the order first touched —
+            a rejected or failed call is never counted.
+        total_input_tokens: Summed across every model call the session
+            has made so far.
+        total_output_tokens: As above.
+        total_cost_usd: This session's running total (an estimate, not a
+            billed amount).
+        duration_seconds: Wall-clock time since the session started.
+    """
+
+    turns: int
+    files_touched: list[str]
+    total_input_tokens: int
+    total_output_tokens: int
+    total_cost_usd: float
+    duration_seconds: float
+
+
+def _extract_pending_approval(state: RunState) -> Optional[PendingChatApproval]:
+    """Read the diff, path, and any co-occurring reasoning off a paused turn.
+
+    The same reconstruction :mod:`agentmeshai.fix_mode` does for its own
+    findings — kept as a separate, small copy here rather than a shared
+    import, since the two modules' pending-approval shapes differ
+    (fix mode's carries no ``tool_use_id`` a caller needs; a chat session
+    has no finding to attach one to).
+    """
+    events = sorted(state.events, key=lambda e: e.seq or 0)
+    approval = next(
+        (e for e in reversed(events) if e.type is EventType.APPROVAL_REQUESTED),
+        None,
+    )
+    if approval is None:
+        return None
+
+    by_id = {e.id: e for e in events}
+    call_event = by_id.get(approval.parent_event_id or "")
+    tool_use_id = call_event.payload.get("tool_use_id", "") if call_event else ""
+    params = approval.payload.get("params") or {}
+
+    reasoning = ""
+    for event in events:
+        if event.type is not EventType.LLM_CALL or event.payload.get("phase") != "response":
+            continue
+        content = (event.payload.get("response") or {}).get("content") or []
+        tool_use_ids = {b.get("id") for b in content if b.get("type") == "tool_use"}
+        if tool_use_id in tool_use_ids:
+            reasoning = "\n".join(
+                b.get("text", "") for b in content if b.get("type") == "text"
+            )
+            break
+
+    return PendingChatApproval(
+        tool_use_id=tool_use_id,
+        path=params.get("path", ""),
+        diff=params.get("diff", ""),
+        reasoning=reasoning,
+    )
+
+
+class ChatSession:
+    """A persistent, multi-turn coding session.
+
+    Attributes:
+        messages: The live conversation so far — every user/assistant/tool
+            exchange, across every turn. Mutated in place by
+            :meth:`send`; read it directly if you need the raw history.
+        agent: The underlying `Agent` every turn runs through.
+    """
+
+    def __init__(
+        self,
+        project_root: Union[str, Path],
+        *,
+        client: Any = None,
+        router: Optional[ModelRouter] = None,
+        context_optimizer: Optional[ContextOptimizer] = None,
+        model: Optional[str] = None,
+        auto_approve: bool = False,
+        max_cost_usd: float = DEFAULT_MAX_COST_USD,
+        max_steps: int = DEFAULT_MAX_STEPS,
+        max_wall_clock_seconds: float = DEFAULT_MAX_WALL_CLOCK_SECONDS,
+        event_log_path: Optional[Union[str, Path]] = None,
+        time_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Start a session.
+
+        Args:
+            project_root: Directory the file-editing/shell tools are
+                sandboxed to.
+            client: Anthropic client for the direct (non-routed) path.
+            router: Enables model routing for this session. Omitted (the
+                default) means the agent talks directly to `client`.
+            context_optimizer: Enables tool-result compression for this
+                session. Omitted (the default) means every tool result
+                goes to the model untouched.
+            model: Model to use, with the same semantics as the other
+                modes (forces `AgentConfig.model` directly with no
+                router; forces `model_override` over the router's
+                default with one).
+            auto_approve: Skip the approval prompt for `apply_patch` for
+                this whole session (task-mode-style autonomy). Off by
+                default — the default is a real prompt before every
+                patch, per the build sequence's own instruction.
+            max_cost_usd, max_steps, max_wall_clock_seconds: Per-turn
+                budget ceilings (not a total across the whole session —
+                each turn gets a fresh allowance, since the framework's
+                own `AgentConfig` ceilings are inherently per-run).
+                `summary()`'s totals are what track the *session's*
+                cumulative cost/tokens.
+            event_log_path: JSONL file to record every turn's events to.
+                Omitted (the default) means the session is held in memory
+                only — recording is opt-in, not automatic.
+            time_fn: Clock used for `summary().duration_seconds`,
+                injectable for tests.
+        """
+        registry = ToolRegistry()
+        register_default_tools(registry, project_root)
+
+        self.config = AgentConfig(
+            name="chat",
+            model=model or DEFAULT_MODEL,
+            system_prompt=SYSTEM_PROMPT,
+            max_steps=max_steps,
+            max_cost_usd=max_cost_usd,
+            max_wall_clock_seconds=max_wall_clock_seconds,
+            requires_approval_for=[] if auto_approve else ["apply_patch"],
+            model_override=model if router is not None else None,
+        )
+        self.agent = Agent(
+            self.config,
+            registry,
+            client=client,
+            router=router,
+            context_optimizer=context_optimizer,
+        )
+        self.messages: list[dict[str, Any]] = []
+        self.log = EventLog(path=event_log_path, run_id="chat-session")
+        self.turn_count = 0
+        self.files_touched: list[str] = []
+        self._files_touched_seen: set[str] = set()
+        self.total_input_tokens = 0
+        self.total_output_tokens = 0
+        self.total_cost_usd = 0.0
+        self._time_fn = time_fn
+        self.started_at = time_fn()
+
+    def send(
+        self,
+        user_message: str,
+        *,
+        approve_fn: Optional[Callable[[PendingChatApproval], bool]] = None,
+    ) -> RunState:
+        """Send one user turn and run it to completion (resolving any pauses).
+
+        Args:
+            user_message: What the user said.
+            approve_fn: Called once per `apply_patch` pause this turn
+                hits — there can be more than one, unlike fix mode's
+                one-per-finding limit, since a human is actively present
+                in a chat session to keep answering. Required unless the
+                session was built with `auto_approve=True`; a pause with
+                no `approve_fn` given is treated as a rejection rather
+                than left hanging.
+
+        Returns:
+            This turn's final state, after resolving every pause it hit.
+        """
+        self.turn_count += 1
+        run_id = f"turn-{self.turn_count}"
+        state = self.agent.run_turn(
+            self.messages, user_message, run_id=run_id, event_log=self.log
+        )
+
+        while state.status is RunStatus.WAITING_APPROVAL:
+            pending = _extract_pending_approval(state)
+            approved = (
+                bool(approve_fn(pending))
+                if approve_fn is not None and pending is not None
+                else False
+            )
+            state = self.agent.resume_turn(
+                self.messages, state, approved=approved, event_log=self.log
+            )
+
+        self._accumulate(state)
+        return state
+
+    def _accumulate(self, state: RunState) -> None:
+        """Fold one turn's events into the session's running totals."""
+        results_by_tool_use_id: dict[Optional[str], Any] = {}
+        for event in state.events:
+            if event.type is EventType.TOOL_RESULT:
+                results_by_tool_use_id[event.payload.get("tool_use_id")] = event
+            elif (
+                event.type is EventType.LLM_CALL
+                and event.payload.get("phase") == "response"
+            ):
+                self.total_input_tokens += event.payload.get("input_tokens", 0)
+                self.total_output_tokens += event.payload.get("output_tokens", 0)
+
+        for event in state.events:
+            if event.type is not EventType.TOOL_CALL:
+                continue
+            if event.payload.get("tool_name") not in ("write_file", "apply_patch"):
+                continue
+            result_event = results_by_tool_use_id.get(event.payload.get("tool_use_id"))
+            if result_event is None:
+                continue
+            if (result_event.payload.get("response") or {}).get("error"):
+                continue  # failed or denied — never actually touched
+            path = (event.payload.get("params") or {}).get("path")
+            if path and path not in self._files_touched_seen:
+                self._files_touched_seen.add(path)
+                self.files_touched.append(path)
+
+        self.total_cost_usd += state.total_cost_usd
+
+    def summary(self) -> ChatSessionSummary:
+        """This session's cumulative totals so far."""
+        return ChatSessionSummary(
+            turns=self.turn_count,
+            files_touched=list(self.files_touched),
+            total_input_tokens=self.total_input_tokens,
+            total_output_tokens=self.total_output_tokens,
+            total_cost_usd=self.total_cost_usd,
+            duration_seconds=self._time_fn() - self.started_at,
+        )

@@ -714,40 +714,9 @@ class Agent:
             context, approved, resolver_note, log, approval_manager
         )
 
-        block = context.gated_block
-        tool_name = block.get("name", "")
-        params = block.get("input") or {}
-
-        if approved:
-            result = self._execute_approved(tool_name, params)
-            self._log_tool_result(
-                log, tool_name, params, result, block, None, resumed.run_id
-            )
-            outcome = _tool_result_block(block.get("id"), result)
-            outcome = self._compress_outcome(
-                outcome, tool_name, log, None, resumed.run_id
-            )
-        else:
-            # Denial is fed back as a failed tool result rather than ending
-            # the run, so the model can explain or route around it — and it
-            # is logged like any other result. Without that event, a later
-            # resume rebuilding the conversation from the log would find a
-            # tool_use with no matching tool_result and build a request the
-            # API rejects.
-            denial = ToolResult(
-                tool_name=tool_name,
-                result=None,
-                error=_denial_message(tool_name, resolver_note),
-                latency_ms=0.0,
-            )
-            self._log_tool_result(
-                log, tool_name, params, denial, block, None, resumed.run_id
-            )
-            outcome = _tool_result_block(block.get("id"), denial)
-            outcome = self._compress_outcome(
-                outcome, tool_name, log, None, resumed.run_id
-            )
-
+        outcome = self._resolve_gated_call(
+            context.gated_block, approved, resolver_note, log, resumed.run_id
+        )
         results = context.prior_results + [outcome]
 
         remaining = self._process_blocks(
@@ -763,6 +732,260 @@ class Agent:
             self._run_loop(
                 resumed, log, None, started, messages=messages, step=context.step
             )
+        except (ReplayDivergenceError, ReplayMismatchError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - recorded as AGENT_ERROR
+            self._log(
+                log,
+                EventType.AGENT_ERROR,
+                {"error": f"{type(exc).__name__}: {exc}"},
+                run_id=resumed.run_id,
+            )
+            resumed.status = RunStatus.FAILED
+
+        return self._finalize(resumed, log)
+
+    # -- persistent sessions (chat mode) ------------------------------------
+
+    def run_turn(
+        self,
+        messages: list[dict[str, Any]],
+        user_message: str,
+        *,
+        run_id: Optional[str] = None,
+        event_log: Optional[EventLog] = None,
+    ) -> RunState:
+        """Continue an existing conversation with one new user turn.
+
+        Unlike :meth:`run`, which always starts a fresh conversation from
+        a single goal, this appends ``user_message`` to ``messages`` and
+        continues the loop from there — mutating the list in place, so
+        the caller's own reference reflects this turn's whole exchange
+        (assistant replies, any tool_use/tool_result pairs) once this
+        returns. Built for a persistent session
+        (:class:`~agentmeshai.chat_mode.ChatSession`) where later turns
+        aren't known in advance — there is deliberately no ``replay_from``
+        here, for exactly that reason: a chat session's whole point is
+        that it isn't a fixed, reproducible script.
+
+        Args:
+            messages: The conversation so far. Mutated in place.
+            user_message: What the user said this turn.
+            run_id: Id for this turn specifically — a fresh run per turn,
+                not one id reused for the whole session. Generated when
+                omitted. A session's cumulative budget/cost is the
+                caller's responsibility to track across turns; see
+                ``ChatSession``.
+            event_log: Log to record into. Supply the session's shared
+                log to keep every turn's events in one place.
+
+        Returns:
+            This turn's final state. If it pauses for approval
+            (``RunStatus.WAITING_APPROVAL``), resolve it with
+            :meth:`resume_turn` — passing this same ``messages`` list —
+            not :meth:`resume`, which reconstructs a single turn's
+            conversation from recorded events and would discard every
+            earlier turn's history a chat session depends on.
+        """
+        messages.append({"role": "user", "content": user_message})
+        state = RunState(
+            goal=user_message,
+            status=RunStatus.RUNNING,
+            run_id=run_id or str(uuid.uuid4()),
+        )
+        log = event_log if event_log is not None else EventLog(
+            path=self.event_log_path, run_id=state.run_id
+        )
+        started = self._time_fn()
+
+        self._log(log, EventType.AGENT_START, {"goal": user_message}, run_id=state.run_id)
+
+        try:
+            self._run_loop(state, log, None, started, messages=messages, step=0)
+        except (ReplayDivergenceError, ReplayMismatchError):
+            raise
+        except Exception as exc:  # noqa: BLE001 - recorded as AGENT_ERROR
+            self._log(
+                log,
+                EventType.AGENT_ERROR,
+                {"error": f"{type(exc).__name__}: {exc}"},
+                run_id=state.run_id,
+            )
+            state.status = RunStatus.FAILED
+
+        return self._finalize(state, log)
+
+    def resume_turn(
+        self,
+        messages: list[dict[str, Any]],
+        run_state: RunState,
+        approved: bool,
+        *,
+        resolver_note: str = "",
+        event_log: Optional[EventLog] = None,
+    ) -> RunState:
+        """Continue a chat turn that paused for approval.
+
+        The live-conversation counterpart to :meth:`resume`: rather than
+        rebuilding the conversation from ``run_state.events`` (which would
+        reconstruct only this one turn, discarding every earlier turn a
+        persistent session already holds in memory), this continues
+        directly from ``messages`` — the same list :meth:`run_turn` was
+        given for this turn, expected to still end in the assistant turn
+        containing the gated call, with nothing appended after it yet.
+        Mutated in place, exactly like :meth:`run_turn`.
+
+        Args:
+            messages: This turn's live conversation, as left by the
+                :meth:`run_turn` call that paused. Mutated in place.
+            run_state: The paused state :meth:`run_turn` returned.
+            approved: Whether the human approved the gated call.
+            resolver_note: Why, recorded on the decision event.
+            event_log: Log to continue writing into — pass the same log
+                ``run_turn`` used.
+
+        Returns:
+            The continued turn's final state.
+
+        Raises:
+            ValueError: If the run is not waiting on an approval, or its
+                gated call cannot be located in ``messages`` (i.e.
+                ``messages`` is not the list this turn actually paused on).
+        """
+        if run_state.status is not RunStatus.WAITING_APPROVAL:
+            raise ValueError(
+                f"Run {run_state.run_id!r} is {run_state.status.value}, not "
+                f"WAITING_APPROVAL — there is nothing to resume."
+            )
+
+        events = sorted(run_state.events, key=lambda event: event.seq or 0)
+        approval = next(
+            (
+                event
+                for event in reversed(events)
+                if event.type is EventType.APPROVAL_REQUESTED
+            ),
+            None,
+        )
+        if approval is None:
+            raise ValueError(
+                f"Run {run_state.run_id!r} has no APPROVAL_REQUESTED event "
+                f"to resume from."
+            )
+        by_id = {event.id: event for event in events}
+        call_event = by_id.get(approval.parent_event_id or "")
+        if call_event is None:
+            raise ValueError(
+                f"The approval event in run {run_state.run_id!r} has no "
+                f"originating TOOL_CALL event to identify the gated call."
+            )
+        gated_id = call_event.payload.get("tool_use_id")
+
+        if not messages or messages[-1].get("role") != "assistant":
+            raise ValueError(
+                "messages does not end in the assistant turn this run "
+                "paused on — pass the same list run_turn was given."
+            )
+        tool_uses = [
+            block
+            for block in messages[-1].get("content") or []
+            if block.get("type") == "tool_use"
+        ]
+        index = next(
+            (
+                position
+                for position, block in enumerate(tool_uses)
+                if block.get("id") == gated_id
+            ),
+            None,
+        )
+        if index is None:
+            raise ValueError(
+                f"The gated tool call {gated_id!r} is not present in "
+                f"messages' last (assistant) turn."
+            )
+
+        # How many model calls this turn already made, so the resumed loop's
+        # step/iteration ceiling picks up where this turn paused rather than
+        # resetting — the same count resume()'s own reconstruction tracks.
+        step = sum(
+            1
+            for event in events
+            if event.type is EventType.LLM_CALL
+            and event.payload.get("phase") == "response"
+        )
+
+        resumed = RunState(
+            goal=run_state.goal,
+            status=RunStatus.RUNNING,
+            run_id=run_state.run_id,
+            total_cost_usd=run_state.total_cost_usd,
+            final_answer=run_state.final_answer,
+        )
+        log = event_log if event_log is not None else self._seeded_log(run_state)
+        started = self._time_fn()
+
+        self._log(
+            log,
+            EventType.APPROVAL_GRANTED if approved else EventType.APPROVAL_DENIED,
+            {
+                "run_id": run_state.run_id,
+                "approval_event_id": approval.id,
+                "tool_name": call_event.payload.get("tool_name"),
+                "params": call_event.payload.get("params") or {},
+                "approved": approved,
+                "resolver_note": resolver_note,
+            },
+            run_id=run_state.run_id,
+        )
+
+        # This turn's already-resolved-but-not-yet-appended results (any
+        # tool_use blocks before the gated one in the *same* assistant
+        # turn) live only in the event log at this point — _process_blocks
+        # discarded its in-memory results when it halted on the gate, the
+        # same reason resume()'s own reconstruction has to recover them
+        # from TOOL_RESULT events rather than an in-memory list. Scoped to
+        # events after this gated turn's own LLM_CALL response — a chat
+        # session's earlier turns already have their tool_results sitting
+        # correctly in `messages`, and re-including them here would
+        # duplicate them under a turn that never asked for them.
+        gated_turn_seq = 0
+        for event in events:
+            if event.type is not EventType.LLM_CALL or event.payload.get("phase") != "response":
+                continue
+            content = (event.payload.get("response") or {}).get("content") or []
+            if gated_id in {b.get("id") for b in content if b.get("type") == "tool_use"}:
+                gated_turn_seq = event.seq or 0
+                break
+
+        prior_results = [
+            {
+                "type": "tool_result",
+                "tool_use_id": event.payload.get("tool_use_id"),
+                "content": _stringify(
+                    (event.payload.get("response") or {}).get("error")
+                    or (event.payload.get("response") or {}).get("result")
+                ),
+                "is_error": bool((event.payload.get("response") or {}).get("error")),
+            }
+            for event in events
+            if event.type is EventType.TOOL_RESULT and (event.seq or 0) > gated_turn_seq
+        ]
+
+        outcome = self._resolve_gated_call(
+            tool_uses[index], approved, resolver_note, log, resumed.run_id
+        )
+        results = prior_results + [outcome]
+
+        remaining = self._process_blocks(tool_uses[index + 1 :], resumed, log, None)
+        if remaining is None:
+            return self._finalize(resumed, log)  # paused or halted again
+        results.extend(remaining)
+
+        messages.append({"role": "user", "content": results})
+
+        try:
+            self._run_loop(resumed, log, None, started, messages=messages, step=step)
         except (ReplayDivergenceError, ReplayMismatchError):
             raise
         except Exception as exc:  # noqa: BLE001 - recorded as AGENT_ERROR
@@ -844,6 +1067,45 @@ class Agent:
             sleep_fn=self._sleep_fn,
         )
         return approved_executor.execute(func, params, tool_name=tool_name)
+
+    def _resolve_gated_call(
+        self,
+        block: dict[str, Any],
+        approved: bool,
+        resolver_note: str,
+        log: EventLog,
+        run_id: str,
+    ) -> dict[str, Any]:
+        """Execute or deny a gated tool_use block and return its tool_result.
+
+        Shared by :meth:`resume` (reconstructs its conversation from a
+        run's recorded events) and :meth:`resume_turn` (continues a live,
+        in-memory conversation directly) — the decision, execution, and
+        optional compression are identical either way; only where the
+        surrounding conversation comes from differs.
+        """
+        tool_name = block.get("name", "")
+        params = block.get("input") or {}
+
+        if approved:
+            result = self._execute_approved(tool_name, params)
+        else:
+            # Denial is fed back as a failed tool result rather than ending
+            # the run, so the model can explain or route around it — and it
+            # is logged like any other result. Without that event, a later
+            # resume rebuilding the conversation from the log would find a
+            # tool_use with no matching tool_result and build a request the
+            # API rejects.
+            result = ToolResult(
+                tool_name=tool_name,
+                result=None,
+                error=_denial_message(tool_name, resolver_note),
+                latency_ms=0.0,
+            )
+
+        self._log_tool_result(log, tool_name, params, result, block, None, run_id)
+        outcome = _tool_result_block(block.get("id"), result)
+        return self._compress_outcome(outcome, tool_name, log, None, run_id)
 
     def _seeded_log(self, run_state: RunState) -> EventLog:
         """Return a log carrying the paused run's history.

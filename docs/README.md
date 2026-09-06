@@ -24,6 +24,7 @@ For end-to-end runnable programs, see [`../examples/`](../examples/).
 | [`task-mode.md`](task-mode.md) | `agentmeshai.task_mode`, `agentmeshai.cli` | The `agent do "<task>"` CLI command: a sane default budget, Step 1's tools wired to Step 2's optimizer and Step 3's router, and a summary of files changed, commands run, tokens, and cost |
 | [`scan-mode.md`](scan-mode.md) | `agentmeshai.scan_mode` | The `agent scan [path]` CLI command: a hand-wired scan/aggregate/report task graph over `Orchestrator`, read-only scan nodes, Python-assigned finding ids, and `findings.json` for a later fix step |
 | [`fix-mode.md`](fix-mode.md) | `agentmeshai.fix_mode` | The `agent fix <finding-id>` / `agent fix --all --file <path>` CLI commands: one finding at a time through the single-agent loop, `apply_patch` gated behind the framework's own approval mechanism, outcomes (fixed/skipped/failed) computed from the run's own events rather than the model's self-report |
+| [`chat-mode.md`](chat-mode.md) | `agentmeshai.chat_mode`, `agentmeshai.cli` | The `agent chat` CLI command: a persistent, multi-turn REPL built on `Agent`'s new `run_turn`/`resume_turn` methods, history that survives across turns in a live in-memory message list, the same approval gate as fix mode (multiple pauses per turn allowed), and running token/cost totals via `/cost` and a session summary on exit |
 
 ## Reading order
 
@@ -53,9 +54,12 @@ If you're new to the repo:
 9. **`scan-mode.md`** — the one place `orchestrator.md`'s task graph,
    not `agent.md`'s single-agent loop, is what a CLI command actually
    runs.
-10. **`fix-mode.md`** — last; back to the single-agent loop, this time
-    reading `scan-mode.md`'s output and exercising `guardrails.md`'s
-    approval gate for real, end to end.
+10. **`fix-mode.md`** — back to the single-agent loop, this time reading
+    `scan-mode.md`'s output and exercising `guardrails.md`'s approval gate
+    for real, end to end.
+11. **`chat-mode.md`** — last; the one mode that needed new primitives on
+    `agent.md`'s own `Agent` (`run_turn`/`resume_turn`) rather than just
+    composing the existing ones, so it depends on everything above it.
 
 ## Module layout
 
@@ -72,6 +76,7 @@ agentmeshai/
   task_mode.py         # run_task, TaskSummary — the `agent do` engine
   scan_mode.py          # run_scan, Finding, ScanSummary — the `agent scan` engine
   fix_mode.py           # run_fix, fix_finding, FixSummary — the `agent fix` engine
+  chat_mode.py          # ChatSession, ChatSessionSummary — the `agent chat` engine
   cli.py                # argparse entry point installed as the `agent` console script
   tools/
     filesystem.py     # FileEditingTools — read_file, write_file, apply_patch

@@ -180,6 +180,50 @@ API rejects outright.
 Approving one gated call does not open the gate generally: if the model
 requests the same tool again later in the same run, it pauses again.
 
+## Persistent sessions: `run_turn` / `resume_turn`
+
+`run()`/`resume()` are built around exactly one run at a time, reconstructed
+from its own recorded events — which is what makes a paused run resumable
+from a different process, but also means each call only ever knows about
+one run's own goal, not an ongoing multi-turn conversation. A chat session
+(`agentmeshai.chat_mode.ChatSession`) needs the opposite trade: many turns,
+one live conversation held in memory, no assumption that a later turn is
+known in advance.
+
+```python
+messages: list = []
+state = agent.run_turn(messages, "read config.py", run_id="turn-1")
+# messages now holds this whole turn's exchange; pass the SAME list to
+# the next turn to keep the conversation going.
+state2 = agent.run_turn(messages, "now add a docstring to load()", run_id="turn-2")
+```
+
+`run_turn` mutates `messages` in place — appending the new user message
+and everything the loop adds after it — rather than reconstructing a
+conversation from `state.events` the way `run()` does. If a turn pauses
+(`WAITING_APPROVAL`), resolve it with `resume_turn`, **not** `resume`:
+
+```python
+resumed = agent.resume_turn(messages, paused_state, approved=True)
+```
+
+`resume()` would reconstruct *only this turn's* conversation from its
+events (starting from `run_state.goal`, exactly like a fresh `run()` would),
+silently discarding every earlier turn a chat session already holds in
+`messages`. `resume_turn` continues directly from the live list instead —
+correct for a session that never leaves the same process, at the cost of
+not supporting resume-from-a-different-process the way `resume()` does.
+Both mutate `messages` in place, and both handle multiple pauses within
+one turn correctly (call `resume_turn` again with whatever state the
+previous call returned, if it's still `WAITING_APPROVAL`).
+
+There is no `replay_from` for either method — a chat session's whole
+point is that its later turns aren't a fixed, reproducible script the way
+a `run()`'s single goal is.
+
+See [`chat-mode.md`](chat-mode.md) for the session wrapper built on top of
+these two methods.
+
 ## Replay
 
 ```python

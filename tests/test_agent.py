@@ -1158,3 +1158,135 @@ def test_refusal_survives_an_event_log_round_trip(tmp_path) -> None:
 
     refusal = next(e for e in reloaded.get_events() if e.type is EventType.MODEL_REFUSED)
     assert refusal.payload["stop_details"] == {"category": "bio", "explanation": "no"}
+
+
+# ---------------------------------------------------------------------------
+# run_turn / resume_turn — persistent (chat) sessions
+# ---------------------------------------------------------------------------
+
+
+def test_run_turn_mutates_messages_and_persists_history_across_turns() -> None:
+    client = FakeClient(
+        [
+            FakeResponse([text_block("hi there")], "end_turn"),
+            FakeResponse([text_block("still here")], "end_turn"),
+        ]
+    )
+    agent = Agent(make_config(), make_registry(), client=client)
+    messages: list = []
+
+    first = agent.run_turn(messages, "hello", run_id="turn-1")
+    assert first.status is RunStatus.COMPLETE
+    assert first.final_answer == "hi there"
+    assert messages[0] == {"role": "user", "content": "hello"}
+
+    second = agent.run_turn(messages, "are you still there?", run_id="turn-2")
+    assert second.status is RunStatus.COMPLETE
+    assert second.final_answer == "still here"
+
+    # The second call's request carries the whole conversation, not just
+    # this turn's new message.
+    second_request = client.messages.calls[-1]
+    assert len(second_request["messages"]) > 1
+    assert any(m.get("content") == "hello" for m in second_request["messages"])
+
+
+def test_run_turn_gives_each_turn_its_own_run_id() -> None:
+    client = FakeClient(
+        [
+            FakeResponse([text_block("a")], "end_turn"),
+            FakeResponse([text_block("b")], "end_turn"),
+        ]
+    )
+    agent = Agent(make_config(), make_registry(), client=client)
+    messages: list = []
+
+    first = agent.run_turn(messages, "one", run_id="turn-1")
+    second = agent.run_turn(messages, "two", run_id="turn-2")
+
+    assert first.run_id == "turn-1"
+    assert second.run_id == "turn-2"
+    # Each state's events are scoped to its own turn, not the whole session.
+    assert all(e.run_id == "turn-1" for e in first.events)
+    assert all(e.run_id == "turn-2" for e in second.events)
+
+
+def test_resume_turn_continues_the_live_list_after_approval() -> None:
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "delete_file", {"path": "x.txt"})], "tool_use"
+            ),
+            FakeResponse([text_block("deleted it")], "end_turn"),
+        ]
+    )
+    config = make_config(requires_approval_for=["delete_file"])
+    agent = Agent(config, make_registry(), client=client)
+    messages: list = []
+
+    paused = agent.run_turn(messages, "delete x.txt", run_id="turn-1")
+    assert paused.status is RunStatus.WAITING_APPROVAL
+    # The assistant's turn (with the gated call) is already in messages;
+    # nothing after it yet.
+    assert messages[-1]["role"] == "assistant"
+
+    resumed = agent.resume_turn(messages, paused, approved=True)
+
+    assert resumed.status is RunStatus.COMPLETE
+    assert resumed.final_answer == "deleted it"
+    # The whole exchange, including the tool_result and final answer
+    # turns, is now part of the live list.
+    assert messages[0] == {"role": "user", "content": "delete x.txt"}
+    assert any(
+        isinstance(m.get("content"), list)
+        and any(b.get("type") == "tool_result" for b in m["content"])
+        for m in messages
+    )
+
+
+def test_resume_turn_denial_records_it_and_run_continues() -> None:
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "delete_file", {"path": "x.txt"})], "tool_use"
+            ),
+            FakeResponse([text_block("okay, I will not delete it")], "end_turn"),
+        ]
+    )
+    config = make_config(requires_approval_for=["delete_file"])
+    agent = Agent(config, make_registry(), client=client)
+    messages: list = []
+
+    paused = agent.run_turn(messages, "delete x.txt", run_id="turn-1")
+    resumed = agent.resume_turn(messages, paused, approved=False)
+
+    assert resumed.status is RunStatus.COMPLETE
+    assert resumed.final_answer == "okay, I will not delete it"
+    assert EventType.APPROVAL_DENIED in [e.type for e in resumed.events]
+
+
+def test_resume_turn_raises_if_not_waiting_for_approval() -> None:
+    client = FakeClient([FakeResponse([text_block("done")], "end_turn")])
+    agent = Agent(make_config(), make_registry(), client=client)
+    messages: list = []
+    state = agent.run_turn(messages, "hi", run_id="turn-1")
+
+    with pytest.raises(ValueError, match="not.*WAITING_APPROVAL"):
+        agent.resume_turn(messages, state, approved=True)
+
+
+def test_resume_turn_raises_if_messages_do_not_match_the_paused_turn() -> None:
+    client = FakeClient(
+        [
+            FakeResponse(
+                [tool_use_block("tu_1", "delete_file", {"path": "x.txt"})], "tool_use"
+            ),
+        ]
+    )
+    config = make_config(requires_approval_for=["delete_file"])
+    agent = Agent(config, make_registry(), client=client)
+    messages: list = []
+    paused = agent.run_turn(messages, "delete x.txt", run_id="turn-1")
+
+    with pytest.raises(ValueError, match="does not end in the assistant turn"):
+        agent.resume_turn([], paused, approved=True)

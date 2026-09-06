@@ -2,11 +2,13 @@
 
 Thin argument-parsing and formatting layer over
 :func:`agentmeshai.task_mode.run_task` (``agent do``),
-:func:`agentmeshai.scan_mode.run_scan` (``agent scan``), and
-:func:`agentmeshai.fix_mode.run_fix` (``agent fix``) — nothing here
-decides how a task gets done, a scan gets run, or a fix gets approved; it
-only turns CLI flags into those functions' arguments and their summary
-dataclasses back into readable output.
+:func:`agentmeshai.scan_mode.run_scan` (``agent scan``),
+:func:`agentmeshai.fix_mode.run_fix` (``agent fix``), and
+:class:`agentmeshai.chat_mode.ChatSession` (``agent chat``) — nothing
+here decides how a task gets done, a scan gets run, a fix gets approved,
+or a chat turn gets resolved; it only turns CLI flags into those
+functions' arguments and their summary dataclasses/state back into
+readable output.
 """
 
 from __future__ import annotations
@@ -15,6 +17,14 @@ import argparse
 import sys
 from typing import Optional, Sequence
 
+from .chat_mode import (
+    DEFAULT_MAX_COST_USD as CHAT_DEFAULT_MAX_COST_USD,
+    DEFAULT_MAX_STEPS as CHAT_DEFAULT_MAX_STEPS,
+    DEFAULT_MAX_WALL_CLOCK_SECONDS as CHAT_DEFAULT_MAX_WALL_CLOCK_SECONDS,
+    ChatSession,
+    ChatSessionSummary,
+    PendingChatApproval,
+)
 from .context_compression import ContextOptimizer
 from .fix_mode import (
     DEFAULT_MAX_COST_USD as FIX_DEFAULT_MAX_COST_USD,
@@ -44,6 +54,7 @@ from .task_mode import (
 
 __all__ = [
     "build_parser",
+    "format_chat_summary",
     "format_fix_summary",
     "format_scan_summary",
     "format_summary",
@@ -60,6 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_do_subcommand(subparsers)
     _add_scan_subcommand(subparsers)
     _add_fix_subcommand(subparsers)
+    _add_chat_subcommand(subparsers)
     return parser
 
 
@@ -492,6 +504,137 @@ def _run_fix(args: argparse.Namespace) -> int:
     return 0 if not summary.failed else 1
 
 
+# ---------------------------------------------------------------------------
+# `agent chat`
+# ---------------------------------------------------------------------------
+
+
+def _add_chat_subcommand(subparsers: "argparse._SubParsersAction") -> None:
+    parser = subparsers.add_parser(
+        "chat", help="Start an interactive, persistent coding chat session."
+    )
+    parser.add_argument(
+        "--project-root",
+        default=".",
+        help="Directory to sandbox file-editing and shell tools to. "
+        "Default: the current directory.",
+    )
+    parser.add_argument(
+        "--auto-approve",
+        action="store_true",
+        help="Skip the approval prompt for apply_patch for this whole "
+        "session (task-mode-style autonomy). Off by default — a real "
+        "prompt before every patch.",
+    )
+    parser.add_argument(
+        "--max-cost",
+        type=float,
+        default=None,
+        metavar="USD",
+        help=f"USD budget ceiling per turn (default: {CHAT_DEFAULT_MAX_COST_USD}).",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help=f"Reasoning/tool-call step ceiling per turn (default: {CHAT_DEFAULT_MAX_STEPS}).",
+    )
+    parser.add_argument(
+        "--max-wall-clock",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Wall-clock time ceiling per turn, in seconds "
+        f"(default: {CHAT_DEFAULT_MAX_WALL_CLOCK_SECONDS}).",
+    )
+    _add_router_and_optimizer_args(parser)
+
+
+def _interactive_chat_approve(pending: PendingChatApproval) -> bool:
+    """The real approval gate: show the diff and reasoning, ask on stdin."""
+    print("\n--- Proposed patch ---")
+    print(f"File: {pending.path}")
+    if pending.reasoning:
+        print(f"Reasoning: {pending.reasoning}")
+    print("Diff:")
+    print(pending.diff)
+    answer = input("Approve this patch? [y/N]: ").strip().lower()
+    return answer in ("y", "yes")
+
+
+def _format_running_totals(summary: ChatSessionSummary) -> str:
+    total_tokens = summary.total_input_tokens + summary.total_output_tokens
+    return (
+        f"[tokens: {total_tokens} total ({summary.total_input_tokens} in / "
+        f"{summary.total_output_tokens} out) | cost: ${summary.total_cost_usd:.4f}]"
+    )
+
+
+def format_chat_summary(summary: ChatSessionSummary) -> str:
+    """Render a :class:`~agentmeshai.chat_mode.ChatSessionSummary` for humans."""
+    lines = [
+        "Session summary:",
+        f"  Turns: {summary.turns}",
+        f"  Files touched: {len(summary.files_touched)}",
+    ]
+    lines.extend(f"    - {path}" for path in summary.files_touched)
+    total_tokens = summary.total_input_tokens + summary.total_output_tokens
+    lines.append(
+        f"  Tokens used: {summary.total_input_tokens} in / "
+        f"{summary.total_output_tokens} out / {total_tokens} total"
+    )
+    lines.append(f"  Estimated cost: ${summary.total_cost_usd:.4f}")
+    lines.append(f"  Duration: {summary.duration_seconds:.1f}s")
+    return "\n".join(lines)
+
+
+def _run_chat(args: argparse.Namespace) -> int:
+    budget_kwargs = {}
+    if args.max_cost is not None:
+        budget_kwargs["max_cost_usd"] = args.max_cost
+    if args.max_steps is not None:
+        budget_kwargs["max_steps"] = args.max_steps
+    if args.max_wall_clock is not None:
+        budget_kwargs["max_wall_clock_seconds"] = args.max_wall_clock
+
+    session = ChatSession(
+        args.project_root,
+        router=_router_from_args(args),
+        context_optimizer=_optimizer_from_args(args),
+        model=args.model,
+        auto_approve=args.auto_approve,
+        event_log_path=args.event_log,
+        **budget_kwargs,
+    )
+    approve_fn = (lambda pending: True) if args.auto_approve else _interactive_chat_approve
+
+    print("Chat session started. Type /exit to quit, /cost for running totals.")
+    while True:
+        try:
+            user_input = input("\nyou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+
+        if not user_input:
+            continue
+        if user_input in ("/exit", "/quit"):
+            break
+        if user_input == "/cost":
+            print(_format_running_totals(session.summary()))
+            continue
+
+        state = session.send(user_input, approve_fn=approve_fn)
+        if state.final_answer:
+            print(f"\nassistant> {state.final_answer}")
+        elif state.status.value != "COMPLETE":
+            print(f"\n[{state.status.value}] This turn did not complete normally.")
+        print(_format_running_totals(session.summary()))
+
+    print("\n" + format_chat_summary(session.summary()))
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Entry point installed as the ``agent`` console script."""
     parser = build_parser()
@@ -502,6 +645,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _run_scan(args)
     if args.command == "fix":
         return _run_fix(args)
+    if args.command == "chat":
+        return _run_chat(args)
     parser.error(f"Unknown command: {args.command}")  # pragma: no cover
     return 2  # pragma: no cover
 

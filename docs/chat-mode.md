@@ -1,0 +1,166 @@
+# Chat mode — `agentmeshai.chat_mode`
+
+`agent chat` — an interactive, persistent REPL. Unlike every other mode in
+this repository, this is not one run to completion: it is
+[`agent.md`](agent.md)'s single-agent loop wrapped in a session that keeps
+the conversation going across turns, so a later turn can refer back to an
+earlier one ("what did I just ask you to do?") the same way a real chat
+does. File edits still go through the framework's own approval gate
+([`guardrails.md`](guardrails.md)) — a real prompt before every
+`apply_patch`, by default.
+
+## Why this needed new `Agent` methods
+
+`run()`/`resume()` ([`agent.md`](agent.md#pausing-and-resuming)) are built
+around exactly one run at a time, reconstructed from that run's own
+recorded events. That is deliberately how a paused run survives a process
+restart — but it also means each call only ever knows about one run's own
+goal, not an ongoing multi-turn conversation. Re-summarizing history into a
+fresh goal every turn would be lossy; reusing one `run_id` across turns
+runs straight into `resume()`'s single-turn reconstruction.
+
+So `Agent` gained two methods built for this trade instead:
+[`run_turn` and `resume_turn`](agent.md#persistent-sessions-run_turn--resume_turn) —
+they operate on a live, in-memory `messages` list that persists across
+calls, reusing every bit of `run()`/`resume()`'s own machinery (budget
+checks, compression, routing, tool execution) underneath. `ChatSession` is
+the thin wrapper built on top of the two.
+
+## Usage
+
+```bash
+agent chat --project-root ./myproject
+```
+
+```
+Chat session started. Type /exit to quit, /cost for running totals.
+
+you> What's in config.py?
+assistant> It contains a single load() function that reads settings from a JSON file.
+[tokens: 812 total (760 in / 52 out) | cost: $0.0031]
+
+you> Add a docstring to load()
+--- Proposed patch ---
+File: config.py
+Reasoning: Adding a short docstring describing load()'s behavior.
+Diff:
+--- config.py
++++ config.py
+@@ -1,2 +1,3 @@
+ def load(path):
++    """Read settings from the JSON file at `path`."""
+     return json.load(open(path))
+Approve this patch? [y/N]: y
+
+assistant> Added a docstring to load().
+[tokens: 1904 total (1780 in / 124 out) | cost: $0.0074]
+
+you> /cost
+[tokens: 1904 total (1780 in / 124 out) | cost: $0.0074]
+
+you> /exit
+
+Session summary:
+  Turns: 2
+  Files touched: 1
+    - config.py
+  Tokens used: 1780 in / 124 out / 1904 total
+  Estimated cost: $0.0074
+  Duration: 47.2s
+```
+
+`--auto-approve` skips the prompt for the whole session (task-mode-style
+autonomy) — same escape-hatch trade-off as fix mode's `--yes`: convenient
+for scripting or a trusted session, but it bypasses the human sign-off this
+build step exists to provide.
+
+## `ChatSession`
+
+```python
+from agentmeshai.chat_mode import ChatSession
+
+session = ChatSession(
+    "./myproject",
+    auto_approve=False,          # a real prompt before every apply_patch
+    max_cost_usd=2.0,            # per-turn ceiling, not a session total
+    max_steps=30,                # per-turn
+    max_wall_clock_seconds=600.0,  # per-turn
+    event_log_path=None,         # None = in-memory only, opt-in to record
+)
+
+state = session.send(
+    "add a docstring to load()",
+    approve_fn=lambda pending: True,  # called once per apply_patch pause
+)
+print(session.summary())
+```
+
+`send()` calls `Agent.run_turn(self.messages, user_message, ...)`, then, for
+as long as the turn comes back `WAITING_APPROVAL`, extracts the pending
+patch's path/diff/reasoning off the paused state and calls
+`agent.resume_turn(self.messages, state, approved=approve_fn(pending), ...)`.
+Unlike fix mode's one-approval-per-finding limit, a single chat turn can
+pause more than once (`read_file` then `apply_patch` on one file, then the
+same on a second file, say) — a human is actively present in a chat session
+to keep answering, so there is no reason to cut it off after one prompt.
+An `approve_fn` that returns nothing usable, or is omitted entirely on a
+session not built with `auto_approve=True`, is treated as a rejection
+rather than left hanging — nothing executes without an explicit yes.
+
+Conversation history (`session.messages`) is kept in memory only unless
+`event_log_path` is given — recording is opt-in here exactly like every
+other mode in this repository, not automatic just because a chat session
+happens to run many turns.
+
+## `/cost` and the session summary
+
+`session.summary()` returns a `ChatSessionSummary`:
+
+| Field | What it counts |
+|---|---|
+| `turns` | User messages sent so far. |
+| `files_touched` | Distinct paths successfully modified via `write_file`/`apply_patch`, in first-touched order — a rejected or failed call is never counted. |
+| `total_input_tokens`, `total_output_tokens` | Summed across every model call the session has made, across every turn. |
+| `total_cost_usd` | This session's running total (an estimate, not a billed amount). |
+| `duration_seconds` | Wall-clock time since the session started. |
+
+The CLI prints a compact one-line version of tokens/cost after every turn
+and on `/cost`, and the full multi-line `format_chat_summary()` rendering
+once, on exit (`/exit`, `/quit`, Ctrl-D, or Ctrl-C) — the same summary
+whether the session ran zero turns or many.
+
+## Flags
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--project-root` | `.` | Sandbox root for the file-editing/shell tools. |
+| `--auto-approve` | off | Skip the `apply_patch` prompt for the whole session. |
+| `--max-cost` | `2.0` | USD budget ceiling *per turn* (not a session total). |
+| `--max-steps` | `30` | Reasoning/tool-call step ceiling per turn. |
+| `--max-wall-clock` | `600.0` | Wall-clock ceiling per turn, in seconds. |
+| `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `agent do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
+
+## Known limitations
+
+- **Budget ceilings are per turn, not per session.** Each `run_turn`/
+  `resume_turn` call gets its own fresh `AgentConfig` allowance — a
+  framework-level ceiling is inherently per-run, and a chat turn is one
+  run. `session.summary()`'s cumulative totals are how the *session's*
+  spend is tracked and surfaced (via `/cost` and the exit summary); nothing
+  stops a long session from spending well past any single turn's ceiling.
+- **No replay support.** There is no `replay_from` for `run_turn`/
+  `resume_turn` — a chat session's later turns aren't a fixed, reproducible
+  script the way a `run()`'s single goal is, so nothing here can be
+  deterministically replayed the way [`agent.md`](agent.md#replay)'s
+  `run()` can.
+- **A pause resumes in-process only.** `resume_turn` continues directly
+  from the live `messages` list held in memory, not by reconstructing from
+  recorded events the way `resume()` does — correct for a session that
+  never leaves the same process, but it means a paused chat turn cannot be
+  resumed from a different process the way a paused `run()` can.
+- **`--auto-approve` is a real escape hatch, not a safe default** — same
+  trade-off as fix mode's `--yes`: it bypasses the human review this build
+  step exists to provide, for the whole session, not just one call.
+- **History held in memory only, unless `--event-log` is given.** Nothing
+  about a chat session is recorded to disk by default; closing the process
+  loses the conversation.

@@ -9,11 +9,12 @@ at a real codebase.
 **Status: early.** File-editing tools (`read_file`, `write_file`,
 `apply_patch`, `run_command`), a context optimizer that compresses
 oversized tool output before it reaches the model, a model router that
-chooses which provider handles each call, and three CLI commands built
+chooses which provider handles each call, and four CLI commands built
 on all three — `agent do "<task>"` (single-agent), `agent scan [path]`
-(a parallel task-graph code review), and `agent fix <finding-id>`
-(approval-gated fixes for what scan found) — are what's here so far. See
-[Build sequence](#build-sequence) for what's next.
+(a parallel task-graph code review), `agent fix <finding-id>`
+(approval-gated fixes for what scan found), and `agent chat`
+(a persistent, multi-turn REPL) — are what's here so far. This completes
+the full build sequence; see [Build sequence](#build-sequence) below.
 
 ```bash
 pip install -e ".[dev]"
@@ -110,6 +111,16 @@ given run configures a `ContextOptimizer`.
   both `failed`, distinctly explained) is computed from the run's own
   events, not the model's self-report.
   → [`docs/fix-mode.md`](docs/fix-mode.md)
+- **Chat mode** — `agent chat`: a persistent, multi-turn REPL built on two
+  new `Agent` methods (`run_turn`/`resume_turn`) that hold the conversation
+  in a live, in-memory message list instead of `run`/`resume`'s
+  one-run-at-a-time, reconstruct-from-events model — so a later turn can
+  refer back to an earlier one. File edits still pause on the same
+  approval gate fix mode uses (a real prompt before every `apply_patch` by
+  default, `--auto-approve` to skip it for the whole session), with
+  running token/cost totals after every turn, `/cost` on demand, and a
+  session summary (turns, files touched, tokens, cost, duration) on exit.
+  → [`docs/chat-mode.md`](docs/chat-mode.md)
 
 ## Documentation
 
@@ -160,7 +171,14 @@ tests as the checkpoint before the next step depends on it:
   behind the framework's existing approval mechanism (no parallel
   confirmation logic), outcome (fixed/skipped/failed) computed from the
   run's own events rather than trusted from the model.
-- **Step 7 — Coding agent: chat mode.** Not started.
+- **Step 7 — Coding agent: chat mode.** Done — `agent chat`, a persistent
+  REPL built on two new `Agent` methods (`run_turn`/`resume_turn`) that
+  keep the conversation in a live message list across turns rather than
+  reconstructing it from a single run's events; file edits still pause on
+  the same approval gate as fix mode (multiple pauses per turn allowed,
+  since a human is actively present), with running token/cost totals,
+  `/cost`, and a session summary on exit. This completes the build
+  sequence.
 
 ## Limitations
 
@@ -254,6 +272,23 @@ Known and deliberate, so you can judge whether this fits:
   entire point of this build step (human review of the exact diff
   before it applies) and nothing stops it from being used on every
   finding. Off by default; use deliberately.
+- **`run_turn`/`resume_turn` (chat mode's engine) support no replay.**
+  There is no `replay_from` for either — a chat session's later turns
+  aren't a fixed, reproducible script the way a `run()`'s single goal is,
+  so nothing in a chat session can be deterministically replayed the way
+  [`docs/agent.md`](docs/agent.md#replay)'s `run()` can.
+  `resume_turn` also only resumes in-process, from the live message list
+  held in memory — unlike `resume()`, it cannot pick a paused turn back up
+  from a different process via the event log.
+- **Chat mode's budget ceilings are per turn, not per session.** Each
+  turn gets its own fresh `AgentConfig` allowance (a framework-level
+  ceiling is inherently per-run); nothing stops a long session from
+  spending well past any single turn's ceiling in aggregate.
+  `session.summary()`'s cumulative totals (and the CLI's `/cost`) are how
+  the session's own running spend is tracked and surfaced.
+- **`agent chat --auto-approve` is the same trade-off as `agent fix --yes`**
+  — a real escape hatch, not a safe default, and it applies for the whole
+  session rather than one call.
 
 ## Installing
 
