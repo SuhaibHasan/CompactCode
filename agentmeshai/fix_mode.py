@@ -50,8 +50,10 @@ DEFAULT_MAX_WALL_CLOCK_SECONDS = 180.0
 
 SYSTEM_PROMPT = (
     "You are fixing one specific code-review finding. You have "
-    "read_file, write_file, apply_patch, run_command, glob_files, and "
-    "search_text, sandboxed to the project directory. Read the file "
+    "read_file, write_file, apply_patch, run_command, glob_files, "
+    "search_text, and web_fetch (read-only, for checking documentation "
+    "or an advisory if that would help), sandboxed to the project "
+    "directory (web_fetch excepted, by nature). Read the file "
     "first (glob_files/search_text if you need to check something "
     "elsewhere before deciding on the fix). Propose exactly one "
     "apply_patch call for the smallest correct fix — briefly explain "

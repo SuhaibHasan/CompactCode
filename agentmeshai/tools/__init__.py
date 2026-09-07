@@ -27,6 +27,7 @@ from .shell import (
     PathEscapesSandboxError,
     register_command_tool,
 )
+from .web import WebFetcher, WebFetchError, register_web_tools
 
 __all__ = [
     "CommandRunner",
@@ -36,10 +37,13 @@ __all__ = [
     "PathTraversalError",
     "PatchConflictError",
     "SearchTools",
+    "WebFetchError",
+    "WebFetcher",
     "register_command_tool",
     "register_default_tools",
     "register_file_editing_tools",
     "register_search_tools",
+    "register_web_tools",
 ]
 
 
@@ -50,10 +54,11 @@ def register_default_tools(
     default_timeout: float = 30.0,
     confine_command_paths: bool = False,
     search_max_results: int = 200,
+    web_timeout: float = 15.0,
     replace: bool = False,
-) -> tuple[FileEditingTools, CommandRunner, SearchTools]:
+) -> tuple[FileEditingTools, CommandRunner, SearchTools, WebFetcher]:
     """Register read_file, write_file, apply_patch, run_command, glob_files,
-    and search_text.
+    search_text, and web_fetch.
 
     Args:
         registry: Registry to register into.
@@ -70,13 +75,15 @@ def register_default_tools(
             split tokens rather than a single well-typed path parameter.
         search_max_results: Passed through to ``glob_files``/
             ``search_text`` as :class:`SearchTools`'s ``max_results``.
+        web_timeout: Passed through to ``web_fetch`` as
+            :class:`~agentmeshai.tools.web.WebFetcher`'s ``timeout``.
         replace: Passed through to each ``registry.register`` call.
 
     Returns:
-        The ``(FileEditingTools, CommandRunner, SearchTools)`` instances
-        backing the registered tools, so a caller (a test, or an agent
-        factory that wants to share state across a run) can invoke them
-        directly without going through the registry.
+        The ``(FileEditingTools, CommandRunner, SearchTools, WebFetcher)``
+        instances backing the registered tools, so a caller (a test, or
+        an agent factory that wants to share state across a run) can
+        invoke them directly without going through the registry.
     """
     files = register_file_editing_tools(registry, project_root, replace=replace)
     shell = register_command_tool(
@@ -89,4 +96,5 @@ def register_default_tools(
     search = register_search_tools(
         registry, project_root, max_results=search_max_results, replace=replace
     )
-    return files, shell, search
+    web = register_web_tools(registry, timeout=web_timeout, replace=replace)
+    return files, shell, search, web

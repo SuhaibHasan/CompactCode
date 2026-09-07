@@ -6,8 +6,9 @@ guardrails, and approval gate are inherited as-is; this repository adds the
 tools and CLI surface that turn that framework into an agent you can point
 at a real codebase.
 
-**Status: early.** File-editing and search tools (`read_file`, `write_file`,
-`apply_patch`, `glob_files`, `search_text`, `run_command`), a context optimizer that compresses
+**Status: early.** File-editing, search, and web tools (`read_file`,
+`write_file`, `apply_patch`, `glob_files`, `search_text`, `run_command`,
+`web_fetch`), a context optimizer that compresses
 oversized tool output before it reaches the model, a model router that
 chooses which provider handles each call, and four CLI commands built
 on all three — `compy do "<task>"` (single-agent), `compy scan [path]`
@@ -73,13 +74,16 @@ given run configures a `ContextOptimizer`.
   passing each node's answer into its dependents' goals, recording into one
   shared log that the whole multi-agent run can be replayed and resumed from.
   → [`docs/orchestrator.md`](docs/orchestrator.md)
-- **File-editing, search, and shell tools** — `read_file`, `write_file`,
+- **File-editing, search, shell, and web tools** — `read_file`, `write_file`,
   `apply_patch` (hash-checked conflict detection against a unified diff),
   `glob_files`/`search_text` (fast, read-only file/content search,
   auto-excluding `.git`/`node_modules`/`.venv`/build directories — no more
-  shelling out to `find`/`grep` through `run_command`), and `run_command`
-  (sandboxed to the project root, timeout-enforced, output-truncated),
-  registered through the same `ToolRegistry` as any other tool.
+  shelling out to `find`/`grep` through `run_command`), `run_command`
+  (sandboxed to the project root, timeout-enforced, output-truncated), and
+  `web_fetch` (read-only, http/https only, a basic SSRF guard rejecting a
+  host that doesn't resolve to a public address — checked again on every
+  redirect hop), registered through the same `ToolRegistry` as any other
+  tool.
   → [`docs/tools.md`](docs/tools.md)
 - **Context optimizer** — compresses oversized tool-result text (pytest
   output, stack traces) before it reaches the model, toggleable per run,
@@ -366,6 +370,16 @@ Known and deliberate, so you can judge whether this fits:
   underneath it, so a false merge or a spurious new id is possible in
   principle, especially across two independently-worded findings for
   genuinely different issues in the same file.
+- **`web_fetch` is not gated behind approval by default** — the same
+  posture as `run_command`, which can already reach the network today
+  (`curl ...`), so this isn't a new capability class. Its SSRF guard
+  (only http/https, only a host that resolves to a public address,
+  re-checked on every redirect hop) is a hostname check made before
+  connecting, not a pinned-address one — DNS changing between the check
+  and the actual connection is a real, if narrow, TOCTOU gap. Not
+  wired into `compy scan`'s own read-only registry, unlike
+  `glob_files`/`search_text` — a deliberate scope boundary, not an
+  oversight.
 - **MCP integration is wired into `compy do`, `compy fix`, and
   `compy chat`** — not `compy scan`, whose nodes are deliberately
   read-only by construction. Task mode's resolution policy is blanket,

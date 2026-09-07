@@ -1,8 +1,8 @@
 # Tools — `agentmeshai.tools`
 
 The first capability built *on* the framework rather than part of it:
-`read_file`, `write_file`, `apply_patch`, `glob_files`, `search_text`, and
-`run_command`, registered through the ordinary
+`read_file`, `write_file`, `apply_patch`, `glob_files`, `search_text`,
+`run_command`, and `web_fetch`, registered through the ordinary
 [`ToolRegistry`](registry.md) — nothing about the [agent loop](agent.md),
 executor, cache, or [approval gate](guardrails.md) needed to change to add
 them.
@@ -14,13 +14,13 @@ from agentmeshai.registry import ToolRegistry
 from agentmeshai.tools import register_default_tools
 
 registry = ToolRegistry()
-files, shell, search = register_default_tools(registry, project_root="/path/to/project")
+files, shell, search, web = register_default_tools(registry, project_root="/path/to/project")
 ```
 
-`register_default_tools` registers all six tools and returns the three
-objects backing them (`FileEditingTools`, `CommandRunner`, `SearchTools`),
-in case a caller wants to invoke a tool directly — or inspect its state —
-without going through the registry.
+`register_default_tools` registers all seven tools and returns the four
+objects backing them (`FileEditingTools`, `CommandRunner`, `SearchTools`,
+`WebFetcher`), in case a caller wants to invoke a tool directly — or
+inspect its state — without going through the registry.
 
 To gate a mutating tool behind human approval, list it in
 [`AgentConfig.requires_approval_for`](agent.md) exactly as any other tool:
@@ -94,7 +94,9 @@ apart from "some files were never actually searched."
 
 Scan mode's otherwise read_file-only registry (see [`scan-mode.md`](scan-mode.md))
 registers both of these too — they're read-only by construction, so they
-fit its "cannot modify anything" invariant exactly.
+fit its "cannot modify anything" invariant exactly. `web_fetch` (below)
+is not registered there, despite being read-only too — a deliberate
+scope boundary, not an oversight; see its own section.
 
 ## `run_command(cmd, timeout=None)`
 
@@ -127,6 +129,49 @@ left alone. This is the same conceptual guarantee `read_file`/
 instead of a single well-typed path parameter, which is also exactly why
 it can't be as precise or as safe a default.
 
+## `web_fetch(url)`
+
+Fetches a URL and returns its content as plain text — HTML is stripped
+to readable text (tags, `<script>`/`<style>` content included, removed),
+other text-like content types (`application/json`, `application/xml`,
+anything `text/*`) are decoded as-is, and anything else becomes a
+placeholder string (`"[non-text content, content-type: ...]"`) rather
+than binary garbage fed to the model — the same reason an MCP tool's
+non-text content becomes one (see [`mcp.md`](mcp.md)). Built on
+`urllib.request`/`html.parser` only — no new dependency for one tool,
+matching this repo's own stance on that (see the top-level README's
+"Why agentmeshai as the foundation").
+
+Unlike every other tool here, a URL is not sandboxed to the project
+root — it can't be, by nature. What `web_fetch` does instead is a basic
+SSRF guard: only `http`/`https` schemes are allowed, and the host must
+resolve *exclusively* to public addresses — refusing, for one concrete
+example, a URL pointing at a cloud metadata endpoint
+(`169.254.169.254`) or the machine's own loopback interface
+(`WebFetchError`, raised before any request is made). The same check
+runs again on every redirect hop a call follows, so a server can't
+sidestep the guard by redirecting somewhere disallowed after an
+initially-permitted URL. This is not a complete SSRF defense — DNS can
+still change between the check and the actual connection, a TOCTOU gap
+inherent to checking a hostname rather than pinning a resolved address
+— but it closes the common case cheaply, with no new dependency.
+
+An ordinary HTTP-level outcome (a 404, a redirect, a slow response) is
+never raised — it comes back as an ordinary result (`status_code`,
+`content`, `truncated`), the same convention `run_command`'s nonzero
+exit code follows. Only a connection that never produced a response at
+all (a timeout, a DNS failure, a connection refused) sets `error`
+instead, with `status_code`/`final_url` both `None`.
+
+`web_fetch` is **not gated behind approval by default**, for the same
+reason `run_command` isn't: `run_command` can already reach the network
+today (`curl ...`), so this tool introduces no new capability class,
+just a structured, truncated, read-only way to do part of what a shell
+command already could. Registered by `register_default_tools` — wired
+into `compy do`, `compy fix`, and `compy chat` the same as every other
+default tool; not into `compy scan`'s own read-only registry (see
+above).
+
 ## Known limitations
 
 - **The result cache doesn't know these tools mutate the filesystem.**
@@ -152,3 +197,12 @@ it can't be as precise or as safe a default.
   Also, `glob_files`/`search_text`'s result cap and `search_text`'s
   file-size cap are checked independently of `run_command`'s and
   `read_file`'s own caps — the three tools don't share one central limit.
+- **`web_fetch`'s SSRF guard is a TOCTOU-prone hostname check, not a
+  pinned-address one.** It resolves and classifies a host's addresses
+  before connecting (and again on every redirect hop), but the actual
+  connection re-resolves independently — a host whose DNS answer
+  changes between the check and the connection is not caught. It also
+  only decides http(s)-reachable-or-not; it does not rate-limit, cache,
+  or dedupe repeated fetches of the same URL the way `ToolCache` caches
+  other tool calls (fetches aren't exempted from that cache, but nothing
+  here invalidates it if the page's content changes server-side).
