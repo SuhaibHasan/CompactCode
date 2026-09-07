@@ -452,6 +452,7 @@ def register_git_tools(
     *,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     replace: bool = False,
+    mutating: bool = True,
 ) -> Optional[GitTools]:
     """Register every git tool on `registry` — nothing at all if
     `project_root` isn't a git repository.
@@ -463,6 +464,17 @@ def register_git_tools(
         max_output_chars: Passed through to `GitTools` as
             `max_output_chars`.
         replace: Passed through to `registry.register`.
+        mutating: When `False`, only the three read-only tools
+            (`git_status`/`git_diff`/`git_log`) are registered —
+            `git_add`/`git_commit`/`git_branch`/`git_push`/
+            `open_pull_request` are left out entirely, not merely
+            gated. Used by `compy fix --open-pr` (see `fix_mode.py`):
+            when a branch/commit/push/PR will be created automatically
+            once every finding in a run is fixed, a per-finding agent
+            simply has no tool it could use to commit or push on its
+            own — structurally, the same reason `git_push` itself has
+            no `--force` parameter, rather than relying on a prompt
+            asking it not to.
 
     Returns:
         The `GitTools` instance backing the registered tools, or `None`
@@ -525,119 +537,120 @@ def register_git_tools(
         tools.git_log,
         replace=replace,
     )
-    registry.register(
-        ToolSchema(
-            name="git_add",
-            description=(
-                "Stage specific files for commit. Always pass the exact "
-                "files to stage — there is no 'stage everything.'"
-            ),
-            params={
-                "paths": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Paths to stage, relative to the project root.",
-                },
-            },
-            required=["paths"],
-        ),
-        tools.git_add,
-        replace=replace,
-    )
-    registry.register(
-        ToolSchema(
-            name="git_commit",
-            description=(
-                "Commit whatever is currently staged (via git_add). "
-                "Never stages anything itself."
-            ),
-            params={
-                "message": {
-                    "type": "string",
-                    "description": "Commit message.",
-                },
-            },
-            required=["message"],
-        ),
-        tools.git_commit,
-        replace=replace,
-    )
-    registry.register(
-        ToolSchema(
-            name="git_branch",
-            description=(
-                "Create and switch to a new branch (create=true, the "
-                "default), or switch to an existing one (create=false)."
-            ),
-            params={
-                "name": {
-                    "type": "string",
-                    "description": "Branch name.",
-                },
-                "create": {
-                    "type": "boolean",
-                    "description": "Create the branch (default true) rather than switching to an existing one.",
-                },
-            },
-            required=["name"],
-        ),
-        tools.git_branch,
-        replace=replace,
-    )
-    registry.register(
-        ToolSchema(
-            name="git_push",
-            description=(
-                "Push a branch to a remote (default: the current branch, "
-                "to 'origin'). Never forces — a rejected push is reported "
-                "as a failure, not retried with --force."
-            ),
-            params={
-                "remote": {
-                    "type": "string",
-                    "description": "Remote name. Defaults to 'origin'.",
-                },
-                "branch": {
-                    "type": "string",
-                    "description": "Branch to push. Omit to push the current branch.",
-                },
-                "set_upstream": {
-                    "type": "boolean",
-                    "description": "Set this as the branch's upstream (git push -u). Defaults to true.",
-                },
-            },
-            required=[],
-        ),
-        tools.git_push,
-        replace=replace,
-    )
-    if tools.pr_tool_available:
+    if mutating:
         registry.register(
             ToolSchema(
-                name="open_pull_request",
+                name="git_add",
                 description=(
-                    "Open a pull request for the current branch via the "
-                    "gh CLI. Push the branch first (git_push) — this "
-                    "does not push for you."
+                    "Stage specific files for commit. Always pass the exact "
+                    "files to stage — there is no 'stage everything.'"
                 ),
                 params={
-                    "title": {
-                        "type": "string",
-                        "description": "Pull request title.",
-                    },
-                    "body": {
-                        "type": "string",
-                        "description": "Pull request description. Defaults to empty.",
-                    },
-                    "base": {
-                        "type": "string",
-                        "description": "Base branch to open the PR against. Omit to use the repository's default branch.",
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Paths to stage, relative to the project root.",
                     },
                 },
-                required=["title"],
+                required=["paths"],
             ),
-            tools.open_pull_request,
+            tools.git_add,
             replace=replace,
         )
+        registry.register(
+            ToolSchema(
+                name="git_commit",
+                description=(
+                    "Commit whatever is currently staged (via git_add). "
+                    "Never stages anything itself."
+                ),
+                params={
+                    "message": {
+                        "type": "string",
+                        "description": "Commit message.",
+                    },
+                },
+                required=["message"],
+            ),
+            tools.git_commit,
+            replace=replace,
+        )
+        registry.register(
+            ToolSchema(
+                name="git_branch",
+                description=(
+                    "Create and switch to a new branch (create=true, the "
+                    "default), or switch to an existing one (create=false)."
+                ),
+                params={
+                    "name": {
+                        "type": "string",
+                        "description": "Branch name.",
+                    },
+                    "create": {
+                        "type": "boolean",
+                        "description": "Create the branch (default true) rather than switching to an existing one.",
+                    },
+                },
+                required=["name"],
+            ),
+            tools.git_branch,
+            replace=replace,
+        )
+        registry.register(
+            ToolSchema(
+                name="git_push",
+                description=(
+                    "Push a branch to a remote (default: the current branch, "
+                    "to 'origin'). Never forces — a rejected push is reported "
+                    "as a failure, not retried with --force."
+                ),
+                params={
+                    "remote": {
+                        "type": "string",
+                        "description": "Remote name. Defaults to 'origin'.",
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "Branch to push. Omit to push the current branch.",
+                    },
+                    "set_upstream": {
+                        "type": "boolean",
+                        "description": "Set this as the branch's upstream (git push -u). Defaults to true.",
+                    },
+                },
+                required=[],
+            ),
+            tools.git_push,
+            replace=replace,
+        )
+        if tools.pr_tool_available:
+            registry.register(
+                ToolSchema(
+                    name="open_pull_request",
+                    description=(
+                        "Open a pull request for the current branch via the "
+                        "gh CLI. Push the branch first (git_push) — this "
+                        "does not push for you."
+                    ),
+                    params={
+                        "title": {
+                            "type": "string",
+                            "description": "Pull request title.",
+                        },
+                        "body": {
+                            "type": "string",
+                            "description": "Pull request description. Defaults to empty.",
+                        },
+                        "base": {
+                            "type": "string",
+                            "description": "Base branch to open the PR against. Omit to use the repository's default branch.",
+                        },
+                    },
+                    required=["title"],
+                ),
+                tools.open_pull_request,
+                replace=replace,
+            )
 
     return tools

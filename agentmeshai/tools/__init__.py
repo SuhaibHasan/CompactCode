@@ -71,6 +71,7 @@ def register_default_tools(
     web_timeout: float = 15.0,
     max_image_bytes: int = 5_000_000,
     replace: bool = False,
+    git_mutating: bool = True,
 ) -> tuple[
     FileEditingTools, CommandRunner, SearchTools, WebFetcher, ImageTools, Optional[GitTools]
 ]:
@@ -100,6 +101,11 @@ def register_default_tools(
             :class:`~agentmeshai.tools.image.ImageTools`'s
             ``max_image_bytes``.
         replace: Passed through to each ``registry.register`` call.
+        git_mutating: Passed through to ``register_git_tools`` as
+            ``mutating`` — ``False`` registers only the read-only
+            ``git_status``/``git_diff``/``git_log`` and leaves out
+            ``git_add``/``git_commit``/``git_branch``/``git_push``/
+            ``open_pull_request`` entirely.
 
     Returns:
         The ``(FileEditingTools, CommandRunner, SearchTools, WebFetcher,
@@ -124,5 +130,7 @@ def register_default_tools(
     image = register_image_tools(
         registry, project_root, max_image_bytes=max_image_bytes, replace=replace
     )
-    git = register_git_tools(registry, project_root, replace=replace)
+    git = register_git_tools(
+        registry, project_root, replace=replace, mutating=git_mutating
+    )
     return files, shell, search, web, image, git

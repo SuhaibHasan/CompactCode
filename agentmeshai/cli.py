@@ -42,6 +42,7 @@ from .fix_mode import (
     Finding,
     FixSummary,
     PendingPatch,
+    PendingPullRequest,
     fix_finding,
     load_findings,
     run_fix,
@@ -505,6 +506,16 @@ def _add_fix_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         "with care — this defeats the point of the approval gate.",
     )
     parser.add_argument(
+        "--open-pr",
+        action="store_true",
+        help="Instead of leaving fixes in the working tree, commit every "
+        "fix from this run onto one new branch and open one pull request "
+        "for all of them — after a separate confirmation prompt, once "
+        "every finding is done. Requires a git repository with a "
+        "GitHub-style origin remote, the `gh` CLI, and a clean working "
+        "tree before starting.",
+    )
+    parser.add_argument(
         "--max-cost",
         type=float,
         default=None,
@@ -570,6 +581,25 @@ def _interactive_approve(
     return answer in ("y", "yes")
 
 
+def _interactive_approve_pr(
+    pending: PendingPullRequest, *, read_line: Callable[[str], str] = input
+) -> bool:
+    """The real approval gate for `--open-pr`'s one run-level confirmation.
+
+    A separate decision from each finding's own `apply_patch` approval:
+    that one only ever confirmed a local file edit, this one confirms
+    pushing to a remote and opening a pull request.
+    """
+    print(f"\n--- About to open a pull request ({len(pending.findings)} fix(es)) ---")
+    print(f"Branch: {pending.branch} (from {pending.base_branch})")
+    print(f"Files: {', '.join(pending.files)}")
+    print(f"Title: {pending.title}")
+    print("Body:")
+    print(pending.body)
+    answer = read_line("Commit, push, and open this pull request? [y/N]: ").strip().lower()
+    return answer in ("y", "yes")
+
+
 def format_fix_summary(summary: FixSummary) -> str:
     """Render a :class:`~agentmeshai.fix_mode.FixSummary` for humans."""
     lines = [
@@ -579,6 +609,20 @@ def format_fix_summary(summary: FixSummary) -> str:
     ]
     for result in summary.results:
         lines.append(f"[{result.outcome.upper()}] {result.finding_id}: {result.detail}")
+    pr = summary.pull_request
+    if pr is not None:
+        lines.append("")
+        if pr.error:
+            lines.append(f"Pull request: {pr.error}")
+        elif pr.pr_url:
+            lines.append(f"Pull request: {pr.pr_url}")
+        elif pr.approved is False:
+            lines.append(
+                f"Pull request: not opened (you said no) — fixes are on "
+                f"branch {pr.branch!r}, uncommitted."
+            )
+        elif pr.approved is None:
+            lines.append("Pull request: none — nothing was fixed in this run.")
     return "\n".join(lines)
 
 
@@ -642,13 +686,20 @@ def _run_fix(args: argparse.Namespace) -> int:
             event_log_path=args.event_log,
             confine_command_paths=args.confine_command_paths,
             mcp_toolset=mcp_toolset,
+            open_pr=args.open_pr,
+            pr_approve_fn=_interactive_approve_pr if args.open_pr else None,
             **budget_kwargs,
         )
-        print(format_fix_summary(summary))
-        return 0 if not summary.failed else 1
+    except ValueError as exc:
+        print(f"--open-pr: {exc}", file=sys.stderr)
+        return 2
     finally:
         if mcp_toolset is not None:
             mcp_toolset.close()
+
+    print(format_fix_summary(summary))
+    pr_ok = summary.pull_request is None or not summary.pull_request.error
+    return 0 if not summary.failed and pr_ok else 1
 
 
 # ---------------------------------------------------------------------------

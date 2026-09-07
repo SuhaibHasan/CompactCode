@@ -266,6 +266,16 @@ MCP tools. `git_status`/`git_diff`/`git_log`/`git_add`/`git_commit`/
 `git_branch` are not gated — read-only or locally-reversible (an
 uncommitted stage or a local branch checkout costs nothing to undo).
 
+`register_default_tools`/`register_git_tools` also take a
+`git_mutating`/`mutating` flag (default `True`); `False` registers only
+`git_status`/`git_diff`/`git_log` and leaves `git_add`/`git_commit`/
+`git_branch`/`git_push`/`open_pull_request` out entirely — not merely
+gated, genuinely absent from the tool list a model sees. This is how
+[`compy fix --open-pr`](fix-mode.md#-open-pr) makes committing/pushing
+mid-finding structurally impossible rather than merely discouraged: the
+commit/push/PR for the whole run happens once, deterministically, in
+`run_fix` itself, after every finding is done.
+
 ## Known limitations
 
 - **The result cache doesn't know these tools mutate the filesystem.**

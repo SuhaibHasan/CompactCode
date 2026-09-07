@@ -137,7 +137,15 @@ given run configures a `ContextOptimizer`.
   diff and the model's reasoning before anything applies. Outcome
   (fixed/skipped/failed — patch conflict or a test failing afterward are
   both `failed`, distinctly explained) is computed from the run's own
-  events, not the model's self-report.
+  events, not the model's self-report. `--open-pr` changes what happens
+  to an approved fix: instead of leaving it in the working tree, every
+  finding in the run shares one new branch, and once they're all done,
+  the ones actually fixed are committed, pushed, and opened as one pull
+  request — after one more, separate confirmation on top of each
+  finding's own patch approval. `git_add`/`git_commit`/`git_branch`/
+  `git_push` simply aren't registered for any finding while `--open-pr`
+  is orchestrating a run, so there's nothing for a model to commit or
+  push mid-finding in the first place.
   → [`docs/fix-mode.md`](docs/fix-mode.md)
 - **Chat mode** — `compy chat` (also `compy` with no subcommand at all):
   a persistent, multi-turn REPL built on two new `Agent` methods
@@ -353,6 +361,14 @@ Known and deliberate, so you can judge whether this fits:
   entire point of this build step (human review of the exact diff
   before it applies) and nothing stops it from being used on every
   finding. Off by default; use deliberately.
+- **`compy fix --open-pr` requires a clean working tree up front, and
+  has no `/scan-fix` (chat) equivalent.** A dirty tree is refused
+  outright rather than guessed about — it only ever stages the exact
+  files it fixes. "One branch/PR for the whole run" doesn't map cleanly
+  onto `/scan-fix`'s one-finding-at-a-time, inside-an-already-open-
+  session shape, so it's `compy fix`'s own CLI flag only. An abandoned
+  branch (a run that fixed nothing) is left behind locally rather than
+  deleted — harmless, since nothing was ever pushed to it.
 - **`run_turn`/`resume_turn` (chat mode's engine) support no replay.**
   There is no `replay_from` for either — a chat session's later turns
   aren't a fixed, reproducible script the way a `run()`'s single goal is,

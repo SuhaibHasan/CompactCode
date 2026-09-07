@@ -11,11 +11,22 @@ than real stdin, exactly the seam this module is built around.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from agentmeshai.cli import format_fix_summary, main
-from agentmeshai.fix_mode import FixSummary, PendingPatch, fix_finding, load_findings, run_fix
+from agentmeshai.fix_mode import (
+    FixResult,
+    FixSummary,
+    PendingPatch,
+    PullRequestOutcome,
+    fix_finding,
+    load_findings,
+    run_fix,
+)
 from agentmeshai.scan_mode import Finding
 from tests.test_agent import FakeClient, FakeResponse, text_block, tool_use_block
 from tests.test_tools import make_diff
@@ -412,3 +423,380 @@ def test_cli_fix_returns_nonzero_when_anything_failed(monkeypatch, tmp_path) -> 
     exit_code = main(["fix", "F1", "--findings-json", str(findings_path), "--yes"])
 
     assert exit_code == 1
+
+
+# ---------------------------------------------------------------------------
+# --open-pr: one branch/commit/push/PR for the whole run, after every
+# finding is done. Real git repos and a real local bare "origin" remote
+# throughout (no mocking git itself) -- only `gh` is faked, since it
+# isn't installed in this environment and would need real GitHub auth.
+# ---------------------------------------------------------------------------
+
+
+def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+
+
+@pytest.fixture
+def git_project(tmp_path: Path) -> Path:
+    """A real git repository with one commit already on `main`."""
+    _git("init", "-b", "main", "-q", cwd=tmp_path)
+    _git("config", "user.email", "test@example.com", cwd=tmp_path)
+    _git("config", "user.name", "Test", cwd=tmp_path)
+    (tmp_path / "README.md").write_text("hello\n")
+    _git("add", "README.md", cwd=tmp_path)
+    _git("commit", "-q", "-m", "initial commit", cwd=tmp_path)
+    return tmp_path
+
+
+@pytest.fixture
+def git_project_with_remote(git_project: Path, tmp_path_factory) -> Path:
+    """`git_project`, with a real local bare repository as its 'origin'
+    remote -- `git_push` in these tests pushes there for real."""
+    bare = tmp_path_factory.mktemp("bare") / "origin.git"
+    _git("init", "--bare", "-q", str(bare), cwd=git_project)
+    _git("remote", "add", "origin", str(bare), cwd=git_project)
+    return git_project
+
+
+@pytest.fixture
+def open_pr_ready(git_project_with_remote: Path, monkeypatch) -> Path:
+    """A repo where `--open-pr`'s preflight passes: `gh` "installed", a
+    "GitHub" remote (both faked -- this suite isn't re-testing
+    `GitTools.pr_tool_available`'s own detection, already covered by
+    tests/test_git.py), and a real local bare repo `git_push` actually
+    pushes to.
+    """
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+    monkeypatch.setattr("agentmeshai.tools.git.GitTools._has_github_remote", lambda self: True)
+    return git_project_with_remote
+
+
+def _fake_gh_pr_create(pr_url: str = "https://github.com/example/repo/pull/1"):
+    """A `subprocess.run` stand-in for `agentmeshai.tools.git.subprocess.run`
+    that fakes only `gh` invocations -- every real `git ...` call (status,
+    add, commit, push) still goes through the genuine `subprocess.run`,
+    since `_finish_open_pr` needs those to actually happen for real.
+    """
+    real_run = subprocess.run
+
+    def fake_run(args, **kwargs):
+        if args and args[0] == "gh":
+            return subprocess.CompletedProcess(args, 0, stdout=pr_url + "\n", stderr="")
+        return real_run(args, **kwargs)
+
+    return fake_run
+
+
+def _commit_calc_py(project: Path) -> None:
+    (project / "calc.py").write_text(BEFORE)
+    _git("add", "calc.py", cwd=project)
+    _git("commit", "-q", "-m", "add calc.py", cwd=project)
+
+
+def _one_finding_client() -> FakeClient:
+    return FakeClient(
+        [
+            FakeResponse([tool_use_block("tu_1", "read_file", {"path": "calc.py"})], "tool_use"),
+            FakeResponse(
+                [
+                    tool_use_block(
+                        "tu_2",
+                        "apply_patch",
+                        {"path": "calc.py", "diff": make_diff("calc.py", BEFORE, AFTER)},
+                    )
+                ],
+                "tool_use",
+            ),
+            FakeResponse([text_block("done")], "end_turn"),
+        ]
+    )
+
+
+def test_run_fix_open_pr_creates_branch_commits_pushes_and_opens_pr(
+    open_pr_ready, monkeypatch
+) -> None:
+    _commit_calc_py(open_pr_ready)
+    monkeypatch.setattr("agentmeshai.tools.git.subprocess.run", _fake_gh_pr_create())
+    pr_calls = []
+
+    summary = run_fix(
+        [make_finding()],
+        open_pr_ready,
+        client=_one_finding_client(),
+        approve_fn=lambda f, p: True,
+        open_pr=True,
+        pr_approve_fn=lambda pending: (pr_calls.append(pending), True)[1],
+    )
+
+    assert len(summary.fixed) == 1
+    outcome = summary.pull_request
+    assert outcome.approved is True
+    assert outcome.pushed is True
+    assert outcome.pr_url == "https://github.com/example/repo/pull/1"
+    assert outcome.error is None
+    assert len(pr_calls) == 1
+    assert pr_calls[0].files == ["calc.py"]
+    assert pr_calls[0].branch == outcome.branch
+
+    # Back on the original branch...
+    status_lines = _git(
+        "status", "--porcelain=v1", "--branch", cwd=open_pr_ready
+    ).stdout.splitlines()
+    assert status_lines[0].startswith("## main")
+    # ...and the fix genuinely reached the remote, on the new branch.
+    _git("fetch", "origin", outcome.branch, cwd=open_pr_ready)
+    pushed_content = _git(
+        "show", f"origin/{outcome.branch}:calc.py", cwd=open_pr_ready
+    ).stdout
+    assert pushed_content == AFTER
+    commit_subject = _git(
+        "log", "-1", "--pretty=%s", f"origin/{outcome.branch}", cwd=open_pr_ready
+    ).stdout.strip()
+    assert commit_subject == "Fix 1 issue found by compy scan"
+
+
+def test_run_fix_open_pr_denial_leaves_fix_uncommitted_on_branch(open_pr_ready) -> None:
+    _commit_calc_py(open_pr_ready)
+
+    summary = run_fix(
+        [make_finding()],
+        open_pr_ready,
+        client=_one_finding_client(),
+        approve_fn=lambda f, p: True,
+        open_pr=True,
+        pr_approve_fn=lambda pending: False,
+    )
+
+    assert len(summary.fixed) == 1
+    outcome = summary.pull_request
+    assert outcome.approved is False
+    assert outcome.pushed is False
+    assert outcome.pr_url is None
+
+    # Nothing discarded: still parked on the new branch, fix present but
+    # uncommitted, nothing pushed anywhere.
+    status_lines = _git(
+        "status", "--porcelain=v1", "--branch", cwd=open_pr_ready
+    ).stdout.splitlines()
+    assert status_lines[0].startswith(f"## {outcome.branch}")
+    assert any("calc.py" in line for line in status_lines[1:])
+    assert (open_pr_ready / "calc.py").read_text() == AFTER
+    fetch = _git("fetch", "origin", outcome.branch, cwd=open_pr_ready)
+    assert fetch.returncode != 0  # nothing to fetch -- never pushed
+
+
+def test_run_fix_open_pr_nothing_fixed_switches_back_without_asking(open_pr_ready) -> None:
+    _commit_calc_py(open_pr_ready)
+    client = FakeClient(
+        [
+            FakeResponse([tool_use_block("tu_1", "read_file", {"path": "calc.py"})], "tool_use"),
+            FakeResponse(
+                [
+                    tool_use_block(
+                        "tu_2",
+                        "apply_patch",
+                        {"path": "calc.py", "diff": make_diff("calc.py", BEFORE, AFTER)},
+                    )
+                ],
+                "tool_use",
+            ),
+        ]
+    )
+    pr_approve_calls = []
+
+    summary = run_fix(
+        [make_finding()],
+        open_pr_ready,
+        client=client,
+        approve_fn=lambda f, p: False,  # reject the patch itself
+        open_pr=True,
+        pr_approve_fn=lambda pending: (pr_approve_calls.append(pending), True)[1],
+    )
+
+    assert len(summary.skipped) == 1
+    outcome = summary.pull_request
+    assert outcome.approved is None
+    assert "Nothing was fixed" in outcome.error
+    assert pr_approve_calls == []  # never even asked
+
+    status_lines = _git(
+        "status", "--porcelain=v1", "--branch", cwd=open_pr_ready
+    ).stdout.splitlines()
+    assert status_lines[0].startswith("## main")
+
+
+def test_run_fix_open_pr_requires_pr_approve_fn(open_pr_ready) -> None:
+    with pytest.raises(ValueError, match="pr_approve_fn"):
+        run_fix(
+            [make_finding()],
+            open_pr_ready,
+            client=FakeClient([]),
+            approve_fn=lambda f, p: True,
+            open_pr=True,
+        )
+
+
+def test_run_fix_open_pr_requires_a_git_repo(tmp_path) -> None:
+    with pytest.raises(ValueError, match="git repository"):
+        run_fix(
+            [make_finding()],
+            tmp_path,
+            client=FakeClient([]),
+            approve_fn=lambda f, p: True,
+            open_pr=True,
+            pr_approve_fn=lambda pending: True,
+        )
+
+
+def test_run_fix_open_pr_requires_gh_and_github_remote(git_project) -> None:
+    with pytest.raises(ValueError, match="gh"):
+        run_fix(
+            [make_finding()],
+            git_project,
+            client=FakeClient([]),
+            approve_fn=lambda f, p: True,
+            open_pr=True,
+            pr_approve_fn=lambda pending: True,
+        )
+
+
+def test_run_fix_open_pr_requires_a_clean_working_tree(open_pr_ready) -> None:
+    (open_pr_ready / "dirty.txt").write_text("uncommitted\n")
+    _git("add", "dirty.txt", cwd=open_pr_ready)
+
+    with pytest.raises(ValueError, match="clean working tree"):
+        run_fix(
+            [make_finding()],
+            open_pr_ready,
+            client=FakeClient([]),
+            approve_fn=lambda f, p: True,
+            open_pr=True,
+            pr_approve_fn=lambda pending: True,
+        )
+
+
+def test_fix_finding_open_pr_does_not_register_mutating_git_tools(git_project) -> None:
+    from agentmeshai.registry import ToolRegistry
+    from agentmeshai.tools import register_default_tools
+
+    registry = ToolRegistry()
+    register_default_tools(registry, git_project, git_mutating=False)
+
+    names = {schema["name"] for schema in registry.to_anthropic_tools()}
+    assert {"git_status", "git_diff", "git_log"} <= names
+    assert not ({"git_add", "git_commit", "git_branch", "git_push"} & names)
+
+
+def test_fix_finding_threads_open_pr_into_git_mutating(monkeypatch, tmp_path) -> None:
+    import agentmeshai.fix_mode as fix_mode_module
+
+    (tmp_path / "calc.py").write_text(BEFORE)
+    captured = {}
+    original = fix_mode_module.register_default_tools
+
+    def spy(registry, project_root, **kwargs):
+        captured.update(kwargs)
+        return original(registry, project_root, **kwargs)
+
+    monkeypatch.setattr("agentmeshai.fix_mode.register_default_tools", spy)
+
+    client = FakeClient([FakeResponse([text_block("not worth fixing")], "end_turn")])
+    fix_finding(make_finding(), tmp_path, client=client, approve_fn=lambda f, p: True, open_pr=True)
+
+    assert captured["git_mutating"] is False
+
+
+def test_format_fix_summary_reports_pull_request_outcome() -> None:
+    summary = FixSummary(
+        results=[FixResult(finding_id="F1", outcome="fixed", detail="ok", approved=True)],
+        pull_request=PullRequestOutcome(
+            branch="compy-fix-1",
+            approved=True,
+            pushed=True,
+            pr_url="https://github.com/x/y/pull/2",
+        ),
+    )
+
+    assert "https://github.com/x/y/pull/2" in format_fix_summary(summary)
+
+
+def test_cli_fix_open_pr_flag_reaches_run_fix(tmp_path, monkeypatch) -> None:
+    findings_path = tmp_path / "findings.json"
+    findings_path.write_text(json.dumps([make_finding().to_dict()]))
+    captured = {}
+
+    def fake_run_fix(findings, project_root, **kwargs):
+        captured.update(kwargs)
+        return FixSummary(results=[])
+
+    monkeypatch.setattr("agentmeshai.cli.run_fix", fake_run_fix)
+
+    exit_code = main(
+        [
+            "fix",
+            "F1",
+            "--findings-json",
+            str(findings_path),
+            "--project-root",
+            str(tmp_path),
+            "--yes",
+            "--open-pr",
+        ]
+    )
+
+    assert exit_code == 0
+    assert captured["open_pr"] is True
+    assert captured["pr_approve_fn"] is not None
+
+
+def test_cli_fix_without_open_pr_passes_false_and_none(tmp_path, monkeypatch) -> None:
+    findings_path = tmp_path / "findings.json"
+    findings_path.write_text(json.dumps([make_finding().to_dict()]))
+    captured = {}
+
+    def fake_run_fix(findings, project_root, **kwargs):
+        captured.update(kwargs)
+        return FixSummary(results=[])
+
+    monkeypatch.setattr("agentmeshai.cli.run_fix", fake_run_fix)
+
+    main(
+        [
+            "fix",
+            "F1",
+            "--findings-json",
+            str(findings_path),
+            "--project-root",
+            str(tmp_path),
+            "--yes",
+        ]
+    )
+
+    assert captured["open_pr"] is False
+    assert captured["pr_approve_fn"] is None
+
+
+def test_cli_fix_open_pr_preflight_error_is_reported_cleanly(tmp_path, monkeypatch) -> None:
+    findings_path = tmp_path / "findings.json"
+    findings_path.write_text(json.dumps([make_finding().to_dict()]))
+
+    def fake_run_fix(findings, project_root, **kwargs):
+        raise ValueError("open_pr=True requires project_root to be a git repository.")
+
+    monkeypatch.setattr("agentmeshai.cli.run_fix", fake_run_fix)
+
+    exit_code = main(
+        [
+            "fix",
+            "F1",
+            "--findings-json",
+            str(findings_path),
+            "--project-root",
+            str(tmp_path),
+            "--yes",
+            "--open-pr",
+        ]
+    )
+
+    assert exit_code == 2

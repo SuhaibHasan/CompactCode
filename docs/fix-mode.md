@@ -67,6 +67,10 @@ approve an untrusted MCP server's tools (see [MCP tools](#mcp-tools)) or
 still prompt through the ordinary `approve_fn` path, subject to the same
 one-approval-per-finding limit as `apply_patch` itself.
 
+`--open-pr` changes what happens to a fix once it's approved — instead
+of leaving it in the working tree, `compy fix` commits it onto a new
+branch and opens a pull request. See [`--open-pr`](#-open-pr) below.
+
 ## Outcomes
 
 Each finding ends in exactly one of three states, computed from the
@@ -95,6 +99,7 @@ run's own events — never just the model's self-report:
 | `--findings-json PATH` | `findings.json` | Where to read findings from. |
 | `--project-root` | `.` | Sandbox root for the file-editing/shell tools. If this is a git repository, the [git tools](tools.md#git-tools) are also registered automatically — no flag needed. |
 | `--yes` | off | Auto-approve every `apply_patch` call — see above. |
+| `--open-pr` | off | Commit every fix from this run onto one new branch and open one pull request for all of them, instead of leaving them in the working tree. See [`--open-pr`](#-open-pr) below. |
 | `--max-cost`, `--max-steps`, `--max-wall-clock` | `1.0` / `10` / `180` | Per-finding budget ceilings (not a total across all findings). |
 | `--mcp-config PATH` | off | Connects one or more MCP servers' tools in, shared across every finding. See [MCP tools](#mcp-tools) below and [`mcp.md`](mcp.md). |
 | `--confine-command-paths` | off | Refuse a `run_command` call whose arguments (including the command name) resolve outside `--project-root`. See [`task-mode.md`](task-mode.md#flags). |
@@ -122,6 +127,92 @@ the same finding only gets the first one resolved (see
 [Outcomes](#outcomes) above). `git_push`/`open_pull_request` are gated
 exactly like an untrusted MCP tool call; `--yes` does not auto-approve
 them (see [above](#usage)).
+
+## `--open-pr`
+
+Without `--open-pr`, an approved fix stays exactly where `apply_patch`
+left it — an uncommitted change in the working tree, same as always.
+With it, `run_fix` orchestrates one branch, one commit, and one pull
+request for the *whole run* — never one per finding, whether you're
+fixing one finding or running `--all` across a dozen:
+
+1. **Preflight**, before any finding is even processed (so no model cost
+   is spent on a run that could never become a PR): `project_root` must
+   be a git repository with a usable `gh` CLI and a GitHub-style
+   `origin` remote (the same `pr_tool_available` check
+   [`tools.md`](tools.md#git-tools) describes), and the working tree
+   must be clean — no staged or unstaged changes. `run_fix` only ever
+   stages the exact files it fixes, so it refuses to guess what a
+   pre-existing dirty tree should do; commit or stash first. Any of
+   these failing raises `ValueError` (`compy fix` reports it to stderr
+   and exits `2`).
+2. A new branch (`compy-fix-<timestamp>-<random>`) is created and
+   checked out immediately — before the first finding runs — off
+   whatever branch you started on. Every finding's own `apply_patch`
+   approval works exactly as without `--open-pr`; the fixes land on this
+   new branch instead of your original one.
+3. **`git_add`/`git_commit`/`git_branch`/`git_push` aren't registered
+   for any finding in this run at all** — not merely gated, genuinely
+   absent from the tool list a model sees — since committing and
+   pushing happens once, deterministically, after every finding is
+   done, not per finding. (`git_status`/`git_diff`/`git_log` stay
+   available.) This sidesteps [the one-approval-per-finding
+   limit](#the-flow-per-finding) entirely: there is nothing left for a
+   model to call that could trigger a second gated call mid-finding.
+4. Once every finding is done, the ones actually fixed (as always,
+   computed from the run's own events, not the model's self-report) are
+   shown to you — branch, files, proposed commit message and PR
+   title/body — as **one more, separate approval**, on top of each
+   finding's own patch approval: that one only ever confirmed a local
+   file edit, this one confirms pushing to a remote and opening a pull
+   request, the same distinction `git_push`/`open_pull_request` are
+   already gated for as tools, just asked once for the whole run instead
+   of per call.
+5. On approval: the fixed files are staged, committed, pushed, and a
+   pull request opened; `compy fix` then switches back to the branch you
+   started on, so your checkout ends up exactly where it began plus the
+   fix living on a remote branch and a PR, not in your working tree. On
+   denial: nothing is discarded — you're left checked out on the new
+   branch with the fixes present but uncommitted, free to commit/push it
+   yourself or throw it away. If nothing was fixed in the run at all,
+   the branch is simply abandoned (never pushed) and you're switched
+   back automatically, without ever being asked.
+
+```bash
+compy fix --all --open-pr --project-root ./myproject
+```
+
+```
+--- Proposed patch for finding F3 (critical) ---
+...
+Approve this patch? [y/N]: y
+
+--- About to open a pull request (2 fix(es)) ---
+Branch: compy-fix-20260907-153012-a91f3c (from main)
+Files: auth.py, config.py
+Title: Fix 2 issues found by compy scan
+Body:
+Fixes the following issue(s) found by `compy scan`, each reviewed and approved by a human before being committed:
+
+- F3 (auth.py): Hardcoded API key.
+- F7 (config.py): Missing input validation.
+
+Opened automatically by `compy fix --open-pr`.
+Commit, push, and open this pull request? [y/N]: y
+
+Fixed: 2, Skipped: 0, Failed: 0
+
+[FIXED] F3: Applied the fix and confirmed tests still pass.
+[FIXED] F7: Applied the fix and confirmed tests still pass.
+
+Pull request: https://github.com/example/repo/pull/42
+```
+
+A precondition failing, a denied PR-level approval, or `git_add`/
+`git_commit`/`git_push`/`open_pull_request` itself failing are all
+reported the same way — plainly, in `FixSummary.pull_request` (rendered
+as the "Pull request: ..." line above) — never silently, and never
+mistaken for a successful PR.
 
 ## The `/scan-fix` chat command
 
@@ -160,3 +251,16 @@ and [`chat-mode.md`](chat-mode.md#slash-commands).
   system prompt asks for this explicitly, but a model that calls
   `apply_patch` with no accompanying text will show an empty reasoning
   line — not a bug, just nothing to show.
+- **`--open-pr` is `compy fix` only — `/scan-fix` (inside `compy chat`)
+  doesn't have an equivalent.** `/scan-fix` fixes one finding at a time
+  inside an already-open, possibly long-running session; "one branch
+  and one PR for the whole run" doesn't map cleanly onto that the way it
+  does onto a single `compy fix`/`compy fix --all` invocation. Use
+  `compy fix --open-pr` (as its own CLI invocation) if you want a PR out
+  of findings you found via `/scan` in a chat session.
+- **`--open-pr` requires a clean working tree up front, and doesn't
+  clean up an abandoned branch.** A dirty tree is refused outright
+  rather than guessed about (see [above](#-open-pr)); if a run fixes
+  nothing, the empty branch it created is left behind locally (never
+  pushed, harmless, but not deleted either) rather than removed
+  automatically.

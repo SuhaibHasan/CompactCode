@@ -15,6 +15,8 @@ Findings are read from ``findings.json``, the machine-readable output
 from __future__ import annotations
 
 import json
+import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
@@ -27,6 +29,7 @@ from .registry import ToolRegistry
 from .router import ModelRouter
 from .scan_mode import Finding
 from .tools import register_default_tools
+from .tools.git import GitTools, is_git_repo
 
 __all__ = [
     "DEFAULT_MAX_COST_USD",
@@ -36,6 +39,8 @@ __all__ = [
     "FixResult",
     "FixSummary",
     "PendingPatch",
+    "PendingPullRequest",
+    "PullRequestOutcome",
     "fix_finding",
     "load_findings",
     "run_fix",
@@ -48,27 +53,49 @@ DEFAULT_MAX_COST_USD = 1.0
 DEFAULT_MAX_STEPS = 10
 DEFAULT_MAX_WALL_CLOCK_SECONDS = 180.0
 
-SYSTEM_PROMPT = (
-    "You are fixing one specific code-review finding. You have "
-    "read_file, write_file, apply_patch, run_command, glob_files, "
-    "search_text, web_fetch (read-only, for checking documentation or "
-    "an advisory if that would help), and read_image (read-only, to see "
-    "a screenshot or diagram directly if one is relevant), sandboxed to "
-    "the project directory (web_fetch excepted, by nature). If this "
-    "project is a git repository, you also have git_status/git_diff/"
-    "git_log (read-only), git_add/git_commit, git_branch, and git_push "
-    "— committing the fix is optional here, not expected of every "
-    "finding. Read the file first (glob_files/search_text if you need "
-    "to check something elsewhere before deciding on the fix). Propose "
-    "exactly one "
-    "apply_patch call for the smallest correct fix — briefly explain "
-    "your reasoning as text in the same turn as that call, since a "
-    "human will review both before deciding whether to approve it. "
-    "After it is applied, run any relevant tests with run_command to "
-    "confirm the fix, then report the result. If you believe the "
-    "finding is not real or not worth fixing, say so in text instead of "
-    "calling apply_patch."
-)
+def _system_prompt(open_pr: bool) -> str:
+    """Fix mode's system prompt, adjusted for whether ``--open-pr`` is
+    orchestrating this run.
+
+    When it is, ``git_add``/``git_commit``/``git_branch``/``git_push``
+    simply aren't registered for this finding at all (see
+    ``fix_finding``'s ``open_pr`` argument and
+    ``register_default_tools``' ``git_mutating``) — a branch/commit/
+    push/PR happens once, deterministically, after every finding in the
+    run is done, so there is nothing to tell the model not to do; it has
+    no tool to do it with. Read-only git_status/git_diff/git_log stay
+    available either way.
+    """
+    git_clause = (
+        "If this project is a git repository, you also have "
+        "git_status/git_diff/git_log (read-only) for context — a branch, "
+        "commit, push, and pull request happen automatically, after "
+        "every finding in this run is done, once this fix is approved."
+        if open_pr
+        else "If this project is a git repository, you also have "
+        "git_status/git_diff/git_log (read-only), git_add/git_commit, "
+        "git_branch, and git_push — committing the fix is optional "
+        "here, not expected of every finding."
+    )
+    return (
+        "You are fixing one specific code-review finding. You have "
+        "read_file, write_file, apply_patch, run_command, glob_files, "
+        "search_text, web_fetch (read-only, for checking documentation or "
+        "an advisory if that would help), and read_image (read-only, to see "
+        "a screenshot or diagram directly if one is relevant), sandboxed to "
+        "the project directory (web_fetch excepted, by nature). "
+        + git_clause
+        + " Read the file first (glob_files/search_text if you need "
+        "to check something elsewhere before deciding on the fix). Propose "
+        "exactly one "
+        "apply_patch call for the smallest correct fix — briefly explain "
+        "your reasoning as text in the same turn as that call, since a "
+        "human will review both before deciding whether to approve it. "
+        "After it is applied, run any relevant tests with run_command to "
+        "confirm the fix, then report the result. If you believe the "
+        "finding is not real or not worth fixing, say so in text instead of "
+        "calling apply_patch."
+    )
 
 
 @dataclass
@@ -137,10 +164,73 @@ class FixResult:
 
 
 @dataclass
+class PendingPullRequest:
+    """What ``run_fix(..., open_pr=True)`` is about to push and open a
+    pull request for, shown to a human via ``pr_approve_fn`` before it
+    does either.
+
+    A second, run-level approval on top of each finding's own
+    ``apply_patch`` approval — that one only ever confirmed a local file
+    edit; this one confirms sharing the result to a remote and opening a
+    PR, the same "visible to others, hard to reverse" distinction
+    ``git_push``/``open_pull_request`` are already gated for as tools
+    (see ``tools/git.py``), just made once for the whole run instead of
+    per gated tool call.
+
+    Attributes:
+        branch: The new branch the fixes were committed on (already
+            created and checked out by the time this is shown).
+        base_branch: The branch this run started on, and will switch
+            back to once it's done, one way or another.
+        findings: The findings actually fixed (``outcome == "fixed"``),
+            in order — what the commit/PR will describe.
+        files: Deduped file paths that will be staged and committed,
+            relative to the project root.
+        title: Proposed pull request title.
+        body: Proposed pull request body.
+    """
+
+    branch: str
+    base_branch: str
+    findings: list[Finding]
+    files: list[str]
+    title: str
+    body: str
+
+
+@dataclass
+class PullRequestOutcome:
+    """What actually happened with ``run_fix(..., open_pr=True)``'s
+    post-fix branch/commit/push/PR step.
+
+    Only ever present on ``FixSummary.pull_request`` when ``open_pr``
+    was used.
+
+    Attributes:
+        branch: The branch created for this run.
+        approved: Whether ``pr_approve_fn`` approved committing and
+            pushing — ``None`` if it was never even asked, because
+            nothing was fixed in this run.
+        pushed: Whether the branch was actually pushed to the remote.
+        pr_url: The opened pull request's URL, if one was opened.
+        error: What went wrong, if anything did — ``pushed``/``pr_url``
+            reflect how far it got before the error, if any progress was
+            made (e.g. pushed but the PR itself failed to open).
+    """
+
+    branch: str
+    approved: Optional[bool]
+    pushed: bool = False
+    pr_url: Optional[str] = None
+    error: Optional[str] = None
+
+
+@dataclass
 class FixSummary:
     """Every finding fix mode attempted, in order."""
 
     results: list[FixResult] = field(default_factory=list)
+    pull_request: Optional[PullRequestOutcome] = None
 
     @property
     def fixed(self) -> list[FixResult]:
@@ -287,6 +377,7 @@ def fix_finding(
     event_log_path: Optional[Union[str, Path]] = None,
     confine_command_paths: bool = False,
     mcp_toolset: Optional[MCPToolset] = None,
+    open_pr: bool = False,
 ) -> FixResult:
     """Propose and, if approved, apply a fix for one finding.
 
@@ -326,6 +417,15 @@ def fix_finding(
             the two resolved; the second is reported `failed`.
             `register()` is safe to call once per finding's fresh
             registry — see `MCPToolset.register`'s own docstring.
+        open_pr: Set by `run_fix` when it's orchestrating a single
+            branch/commit/push/PR for the whole run (see its own
+            `open_pr` argument) — `git_add`/`git_commit`/`git_branch`/
+            `git_push` simply aren't registered for this finding at all
+            when `True` (structurally, not just by instruction: there is
+            nothing to accidentally commit or push mid-finding), and the
+            system prompt is adjusted to match. Not meant to be set
+            directly by a caller driving `fix_finding` on its own —
+            there would be nothing to commit the result afterward.
 
     Returns:
         This finding's outcome — never raises for a rejected or
@@ -333,7 +433,10 @@ def fix_finding(
     """
     registry = ToolRegistry()
     _, _, _, _, _, git = register_default_tools(
-        registry, project_root, confine_command_paths=confine_command_paths
+        registry,
+        project_root,
+        confine_command_paths=confine_command_paths,
+        git_mutating=not open_pr,
     )
     if mcp_toolset is not None:
         mcp_toolset.register(registry)
@@ -341,7 +444,7 @@ def fix_finding(
     config = AgentConfig(
         name=f"fix-{finding.id}",
         model=model or DEFAULT_MODEL,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=_system_prompt(open_pr),
         max_steps=max_steps,
         max_cost_usd=max_cost_usd,
         max_wall_clock_seconds=max_wall_clock_seconds,
@@ -402,6 +505,125 @@ def fix_finding(
     )
 
 
+def _fix_summary_lines(
+    fixed: list[FixResult], findings_by_id: dict[str, Finding]
+) -> list[str]:
+    return [
+        f"- {findings_by_id[r.finding_id].id} ({findings_by_id[r.finding_id].file}): "
+        f"{findings_by_id[r.finding_id].description}"
+        for r in fixed
+    ]
+
+
+def _pr_title(fixed: list[FixResult]) -> str:
+    n = len(fixed)
+    return f"Fix {n} issue{'s' if n != 1 else ''} found by compy scan"
+
+
+def _commit_message(
+    title: str, fixed: list[FixResult], findings_by_id: dict[str, Finding]
+) -> str:
+    return title + "\n\n" + "\n".join(_fix_summary_lines(fixed, findings_by_id))
+
+
+def _pr_body(fixed: list[FixResult], findings_by_id: dict[str, Finding]) -> str:
+    lines = [
+        "Fixes the following issue(s) found by `compy scan`, each reviewed "
+        "and approved by a human before being committed:",
+        "",
+        *_fix_summary_lines(fixed, findings_by_id),
+        "",
+        "Opened automatically by `compy fix --open-pr`.",
+    ]
+    return "\n".join(lines)
+
+
+def _finish_open_pr(
+    git: GitTools,
+    original_branch: str,
+    branch: str,
+    fixed: list[FixResult],
+    findings_by_id: dict[str, Finding],
+    pr_approve_fn: Callable[[PendingPullRequest], bool],
+) -> PullRequestOutcome:
+    """The deterministic part of `--open-pr`: stage exactly the fixed
+    files, commit, push, and open a PR — run once per `run_fix` call,
+    after every finding has already been through its own independent
+    `apply_patch` approval. Never touches the model or the agent loop;
+    this is plain orchestration over the same `GitTools` a finding's own
+    (mutating-tools-disabled, see `fix_finding`'s `open_pr` argument)
+    registry would otherwise have exposed as tools.
+    """
+    if not fixed:
+        git.git_branch(original_branch, create=False)
+        return PullRequestOutcome(
+            branch=branch,
+            approved=None,
+            error="Nothing was fixed in this run -- no branch pushed, no PR opened.",
+        )
+
+    files: list[str] = []
+    for result in fixed:
+        path = findings_by_id[result.finding_id].file
+        if path not in files:
+            files.append(path)
+
+    title = _pr_title(fixed)
+    pending = PendingPullRequest(
+        branch=branch,
+        base_branch=original_branch,
+        findings=[findings_by_id[r.finding_id] for r in fixed],
+        files=files,
+        title=title,
+        body=_pr_body(fixed, findings_by_id),
+    )
+    if not pr_approve_fn(pending):
+        return PullRequestOutcome(branch=branch, approved=False)
+
+    add_result = git.git_add(files)
+    if not add_result.get("success"):
+        return PullRequestOutcome(
+            branch=branch,
+            approved=True,
+            error=f"git_add failed: {add_result.get('error')}",
+        )
+
+    commit_result = git.git_commit(_commit_message(title, fixed, findings_by_id))
+    if not commit_result.get("success"):
+        return PullRequestOutcome(
+            branch=branch,
+            approved=True,
+            error=f"git_commit failed: {commit_result.get('error')}",
+        )
+
+    push_result = git.git_push(branch=branch)
+    if not push_result.get("success"):
+        return PullRequestOutcome(
+            branch=branch,
+            approved=True,
+            error=f"git_push failed: {push_result.get('error')}",
+        )
+
+    pr_result = git.open_pull_request(title=title, body=pending.body)
+    if not pr_result.get("success"):
+        outcome = PullRequestOutcome(
+            branch=branch,
+            approved=True,
+            pushed=True,
+            error=(
+                f"Pushed to origin/{branch}, but opening the pull request "
+                f"failed: {pr_result.get('error')}"
+            ),
+        )
+    else:
+        outcome = PullRequestOutcome(
+            branch=branch, approved=True, pushed=True, pr_url=pr_result.get("url")
+        )
+
+    git.git_branch(original_branch, create=False)
+    return outcome
+
+
 def run_fix(
     findings: list[Finding],
     project_root: Union[str, Path],
@@ -417,6 +639,8 @@ def run_fix(
     event_log_path: Optional[Union[str, Path]] = None,
     confine_command_paths: bool = False,
     mcp_toolset: Optional[MCPToolset] = None,
+    open_pr: bool = False,
+    pr_approve_fn: Optional[Callable[[PendingPullRequest], bool]] = None,
 ) -> FixSummary:
     """Fix each finding in turn, one independent agent run at a time.
 
@@ -441,10 +665,84 @@ def run_fix(
             own fresh `ToolRegistry`; `MCPToolset.register` is safe to
             call once per finding this way), rather than reconnecting a
             server once per finding.
+        open_pr: If set, every finding in this run shares one new git
+            branch (created before any finding is processed, off
+            whatever branch `project_root` is currently on), and once
+            every finding is done, the ones actually fixed are staged,
+            committed, and pushed as one commit, then opened as one pull
+            request — never one branch/PR per finding, regardless of how
+            many findings this call processes. `pr_approve_fn` gets one
+            last say before any of that happens. Each finding's own
+            `apply_patch` still goes through `approve_fn` exactly as
+            without `open_pr`; the only difference `open_pr` makes to
+            `fix_finding` itself is that `git_add`/`git_commit`/
+            `git_branch`/`git_push` aren't registered for it at all (see
+            `fix_finding`'s own `open_pr` argument) — nothing for the
+            model to commit or push mid-finding, since `run_fix` does
+            that once, deterministically, afterward.
+        pr_approve_fn: Required if `open_pr` is set — called once, after
+            every finding is done, with a `PendingPullRequest` describing
+            the branch, the fixed findings, the files that will be
+            committed, and the proposed title/body; return `True` to
+            commit/push/open the PR, `False` to leave the fixes
+            uncommitted on the new branch instead (nothing is discarded
+            either way).
 
     Returns:
-        Every finding's outcome, in the order given.
+        Every finding's outcome, in the order given, plus
+        `FixSummary.pull_request` describing what `open_pr` did (`None`
+        if `open_pr` was left off).
+
+    Raises:
+        ValueError: If `open_pr` is set but a precondition it needs
+            isn't met — checked before any finding is processed, so no
+            model cost is spent on a run that could never be delivered
+            as a PR: no `pr_approve_fn`; `project_root` isn't a git
+            repository; there's no usable `gh` CLI plus GitHub `origin`
+            remote; or the working tree already has staged or unstaged
+            changes (`run_fix` only ever stages the exact files it
+            fixes, so it refuses to guess what a pre-existing dirty tree
+            should do — commit or stash first).
     """
+    git: Optional[GitTools] = None
+    original_branch: Optional[str] = None
+    branch_name: Optional[str] = None
+
+    if open_pr:
+        if pr_approve_fn is None:
+            raise ValueError("open_pr=True requires pr_approve_fn.")
+        if not is_git_repo(project_root):
+            raise ValueError(
+                "open_pr=True requires project_root to be a git repository."
+            )
+        git = GitTools(project_root)
+        if not git.pr_tool_available:
+            raise ValueError(
+                "open_pr=True requires the `gh` CLI to be installed and "
+                "this repository to have a GitHub-style `origin` remote."
+            )
+        status = git.git_status()
+        if not status.get("success"):
+            raise ValueError(f"Could not read git status: {status.get('error')}")
+        if status["staged"] or status["unstaged"]:
+            raise ValueError(
+                "open_pr=True requires a clean working tree (no staged or "
+                "unstaged changes) before starting -- run_fix only ever "
+                "stages the exact files it fixes, so it refuses to guess "
+                "what else a pre-existing dirty tree should do. Commit or "
+                "stash your changes first."
+            )
+        original_branch = status["branch"]
+        branch_name = (
+            f"compy-fix-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        )
+        branch_result = git.git_branch(branch_name, create=True)
+        if not branch_result.get("success"):
+            raise ValueError(
+                f"Could not create branch {branch_name!r}: "
+                f"{branch_result.get('error')}"
+            )
+
     results = [
         fix_finding(
             finding,
@@ -460,7 +758,22 @@ def run_fix(
             event_log_path=event_log_path,
             confine_command_paths=confine_command_paths,
             mcp_toolset=mcp_toolset,
+            open_pr=open_pr,
         )
         for finding in findings
     ]
-    return FixSummary(results=results)
+
+    if not open_pr:
+        return FixSummary(results=results)
+
+    assert git is not None and original_branch is not None and branch_name is not None
+    findings_by_id = {f.id: f for f in findings}
+    pull_request = _finish_open_pr(
+        git,
+        original_branch,
+        branch_name,
+        [r for r in results if r.outcome == "fixed"],
+        findings_by_id,
+        pr_approve_fn,
+    )
+    return FixSummary(results=results, pull_request=pull_request)
