@@ -39,7 +39,10 @@ compy chat --project-root ./myproject
 ```
 Chat session started. Type /exit to quit, /cost for running totals,
 /scan [path] to scan for issues, /scan-fix <report> <id> to fix one,
-/scan-verify <report> <id> to record a manual fix, /help to list these again.
+/scan-verify <report> <id> to record a manual fix, /help to list these
+again. While a turn is running, type a new message and press Enter to
+interrupt it and redirect — it stops at the next safe point, not
+mid-tool-call.
 
 you> What's in config.py?
 assistant> It contains a single load() function that reads settings from a JSON file.
@@ -178,6 +181,46 @@ mention it yourself — a real (documented, not yet closed) gap, not an
 oversight, in the same spirit as [Known limitations](#known-limitations)
 below.
 
+## Mid-run interruption
+
+`compy do`/`compy scan`/`compy fix` are fire-and-forget — once started,
+there's no way to redirect or stop one short of killing the process.
+`compy chat` is the one mode that can be interrupted mid-turn: type a
+new message and press Enter while a turn is actively running (a
+tool-call loop, a long model response), and it takes effect the moment
+the turn reaches its next safe point — after whichever tool call is
+currently in flight finishes, before the next model call starts. Never
+mid-tool-call: an `apply_patch`/`run_command` already underway always
+completes, so nothing is left half-applied.
+
+```
+you> refactor the auth module to use the new session class
+[reads auth.py, proposes a patch...]
+never mind, just add a docstring to the login function instead
+
+[Interrupted — continuing with your new message]
+[tokens: 2104 total (1920 in / 184 out) | cost: $0.0098]
+
+assistant> Added a docstring to login().
+```
+
+This is `Agent.run_turn`/`resume_turn`'s `cancel_check` parameter (see
+[`agent.md`](agent.md#mid-turn-interruption-cancel_check)), wired up by
+`compy chat`'s own REPL: one background thread owns stdin for the whole
+session (a persistent-session's own turn loop and the REPL's next
+prompt both need "the next line," and only one thing may ever call the
+real `input()` at a time, or two readers would race for the same
+line), feeding a queue that `session.send`'s `cancel_check` polls once
+per step. A line already waiting when a turn *starts* is never treated
+as an interrupt of it — only one that arrives while the turn is
+actually running — so a message typed just before the turn began
+becomes that turn's own input, not an immediate redirect of it; only
+what's typed *after* the turn is under way can interrupt it.
+
+Ctrl-C (`KeyboardInterrupt`) is a different, harder stop, unrelated to
+this mechanism — it ends the session outright rather than redirecting
+a turn.
+
 ## Streaming
 
 `compy chat` prints each turn's answer as it arrives by default, rather
@@ -311,3 +354,19 @@ synchronous end to end.
   `<project-root>/findings.json`**, never to wherever `path` itself is —
   scanning a subdirectory doesn't get its own report file. Matches "the
   root of the project" rather than "the root of whatever was scanned."
+- **Mid-run interruption is "type + Enter," not an instant keypress.**
+  There's no raw-terminal-mode handling here (no ESC-to-interrupt) — you
+  have to finish typing your redirect and press Enter before it takes
+  effect, the same as any other line this REPL reads. A real terminal
+  still echoes what you type as you type it, so you see your own
+  keystrokes appear even while the assistant's output is still printing;
+  there's just no dedicated "you are now interrupting" indicator until
+  Enter lands. Ctrl-C remains a separate, harder stop that ends the
+  session outright, not a redirect.
+- **An interrupt can only be noticed between steps, never mid-tool-call
+  or mid-model-response.** A long-running `run_command` (a slow test
+  suite, say) or a single long model response can't be cut short — the
+  redirect takes effect right after that step finishes, not sooner. This
+  is deliberate: interrupting a tool call already in progress would risk
+  a half-applied patch or a killed-mid-write process, not just a
+  slower-than-liked wait.

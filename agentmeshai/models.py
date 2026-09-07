@@ -66,6 +66,7 @@ class EventType(Enum):
     AGENT_COMPLETE = "AGENT_COMPLETE"
     AGENT_ERROR = "AGENT_ERROR"
     BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
+    INTERRUPTED = "INTERRUPTED"
 
 
 @dataclass
@@ -144,6 +145,7 @@ class RunStatus(Enum):
     COMPLETE = "COMPLETE"
     FAILED = "FAILED"
     BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
+    INTERRUPTED = "INTERRUPTED"
 
 
 @dataclass
@@ -158,6 +160,10 @@ class RunState:
             during the run.
         total_cost_usd: Running total of USD spend across all agents.
         final_answer: The run's final output, once status is COMPLETE.
+        pending_message: Set only when ``status is RunStatus.INTERRUPTED``
+            — the new message that interrupted this run (see
+            ``Agent.run_turn``'s ``cancel_check``), for the caller to
+            send as the next turn. ``None`` for every other status.
     """
 
     goal: str
@@ -166,3 +172,4 @@ class RunState:
     events: list[Event] = field(default_factory=list)
     total_cost_usd: float = 0.0
     final_answer: Optional[str] = None
+    pending_message: Optional[str] = None

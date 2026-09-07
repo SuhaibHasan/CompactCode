@@ -66,6 +66,7 @@ def test_event_type_members() -> None:
         "AGENT_COMPLETE",
         "AGENT_ERROR",
         "BUDGET_EXCEEDED",
+        "INTERRUPTED",
     }
     assert {member.value for member in EventType} == expected
 
@@ -145,5 +146,6 @@ def test_run_status_members() -> None:
         "COMPLETE",
         "FAILED",
         "BUDGET_EXCEEDED",
+        "INTERRUPTED",
     }
     assert {member.value for member in RunStatus} == expected

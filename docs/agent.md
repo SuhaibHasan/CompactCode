@@ -295,6 +295,36 @@ There is no `replay_from` for either method — a chat session's whole
 point is that its later turns aren't a fixed, reproducible script the way
 a `run()`'s single goal is.
 
+### Mid-turn interruption: `cancel_check`
+
+Both methods take an optional `cancel_check: Callable[[], Optional[str]]`,
+consulted once per iteration of the turn's own loop — before the next
+model call, never mid-flight of one already in progress, so a tool call
+that has started (an `apply_patch`, a `run_command`) always finishes
+rather than being cut off partway through:
+
+```python
+def cancel_check() -> Optional[str]:
+    return "stop and check the tests first" if something_changed else None
+
+state = agent.run_turn(messages, "refactor auth.py", cancel_check=cancel_check)
+if state.status is RunStatus.INTERRUPTED:
+    print(state.pending_message)  # "stop and check the tests first"
+```
+
+Returning a non-`None` string means "stop now, and here's what should
+happen next": the run halts with `status=RunStatus.INTERRUPTED` and that
+string on `state.pending_message`, rather than continuing to the next
+step. `messages` (mutated in place, as always) reflects exactly the
+completed work up to that point — nothing for the step that never ran.
+Neither `run_turn`/`resume_turn` start the next turn themselves; that's
+the caller's job (see `compy chat`'s own REPL,
+[`chat-mode.md`](chat-mode.md#mid-run-interruption)). Omit `cancel_check`
+(the default) for a turn that can't be interrupted mid-flight, exactly as
+before this parameter existed — `run()`/`resume()` never accept one at
+all, so task mode, scan mode, fix mode, and `Orchestrator` can never
+produce `RunStatus.INTERRUPTED`.
+
 See [`chat-mode.md`](chat-mode.md) for the session wrapper built on top of
 these two methods.
 

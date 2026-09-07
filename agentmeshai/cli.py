@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import shlex
 import sys
+import threading
 from dataclasses import replace
 from pathlib import Path
-from typing import Optional, Sequence, Union
+from typing import Callable, Optional, Sequence, Union
 
 from .chat_mode import (
     DEFAULT_MAX_COST_USD as CHAT_DEFAULT_MAX_COST_USD,
@@ -45,6 +47,7 @@ from .fix_mode import (
     run_fix,
 )
 from .mcp_integration import MCPSettings, MCPToolset
+from .models import RunStatus
 from .router import ModelRouter, RouterSettings
 from .scan_mode import (
     DEFAULT_MAX_COST_USD as SCAN_DEFAULT_MAX_COST_USD,
@@ -526,13 +529,23 @@ def _add_fix_subcommand(subparsers: "argparse._SubParsersAction") -> None:
     _add_router_and_optimizer_args(parser)
 
 
-def _interactive_approve(finding: Finding, pending: PendingPatch) -> bool:
+def _interactive_approve(
+    finding: Finding, pending: PendingPatch, *, read_line: Callable[[str], str] = input
+) -> bool:
     """The real approval gate: show what's pending and its reasoning, ask on stdin.
 
     `apply_patch` keeps its own diff-focused rendering; any other gated
     tool — most commonly an untrusted MCP server's, if one is checked
     before the patch is proposed — gets a generic one showing its name
     and raw arguments instead, since there's no diff to show.
+
+    Args:
+        finding, pending: What to show and decide on.
+        read_line: How to prompt and read the answer — the builtin
+            `input` by default. `/scan-fix` (inside `compy chat`)
+            supplies a queue-backed substitute instead, since a
+            background thread already owns stdin there — see
+            `_run_chat`'s own docstring.
     """
     if pending.tool_name == "apply_patch":
         print(f"\n--- Proposed patch for finding {finding.id} ({finding.severity}) ---")
@@ -552,7 +565,7 @@ def _interactive_approve(finding: Finding, pending: PendingPatch) -> bool:
         print("Arguments:")
         print(json.dumps(pending.params, indent=2, default=str))
         prompt = "Approve this tool call? [y/N]: "
-    answer = input(prompt).strip().lower()
+    answer = read_line(prompt).strip().lower()
     return answer in ("y", "yes")
 
 
@@ -740,13 +753,22 @@ def _add_chat_subcommand(subparsers: "argparse._SubParsersAction") -> None:
     _add_router_and_optimizer_args(parser)
 
 
-def _interactive_chat_approve(pending: PendingChatApproval) -> bool:
+def _interactive_chat_approve(
+    pending: PendingChatApproval, *, read_line: Callable[[str], str] = input
+) -> bool:
     """The real approval gate: show what's pending and its reasoning, ask on stdin.
 
     `apply_patch` keeps its own diff-focused rendering (the shape this
     prompt originally had); any other gated tool — most commonly an
     untrusted MCP server's — gets a generic one showing its name and raw
     arguments instead, since there's no diff to show.
+
+    Args:
+        pending: What to show and decide on.
+        read_line: How to prompt and read the answer — the builtin
+            `input` by default; `_run_chat` supplies a queue-backed
+            substitute instead, since a background thread there already
+            owns stdin (see its own docstring for why).
     """
     if pending.tool_name == "apply_patch":
         print("\n--- Proposed patch ---")
@@ -764,7 +786,7 @@ def _interactive_chat_approve(pending: PendingChatApproval) -> bool:
         print("Arguments:")
         print(json.dumps(pending.params, indent=2, default=str))
         prompt = "Approve this tool call? [y/N]: "
-    answer = input(prompt).strip().lower()
+    answer = read_line(prompt).strip().lower()
     return answer in ("y", "yes")
 
 
@@ -808,6 +830,108 @@ def _none_if_disabled(value: Optional[float]) -> Optional[float]:
 #: scanned — "the root of the project" the user asked about, not
 #: wherever a sub-path being scanned happens to be.
 _CHAT_REPORT_FILENAME = "findings.json"
+
+
+#: Pushed onto a chat session's stdin queue in place of a real line, when
+#: the background reader hits EOF (Ctrl-D) or the fake `input` a test
+#: supplies runs out (`StopIteration` — see `_start_stdin_reader`).
+_STDIN_CLOSED = object()
+
+
+def _start_stdin_reader() -> "queue.Queue":
+    """Start the one background thread that ever reads a line of input
+    for the rest of a `compy chat` session, and return the queue it feeds.
+
+    Mid-run interruption needs a new line to be noticeable *while a turn
+    is already running* — not just at the "you> " prompt between turns —
+    which means something has to be reading stdin concurrently with
+    `session.send(...)`. But stdin is one shared resource: two things
+    both calling the real `input()` at once (the REPL's own prompt and,
+    say, an approval prompt shown mid-turn) would race for the same line.
+    So exactly one thread ever calls the real `input()` for the session's
+    whole life, and everything else — `_run_chat`'s own prompt,
+    `_interactive_chat_approve`, `_interactive_approve` when `/scan-fix`
+    reuses it, and the turn loop's own `cancel_check` — reads from this
+    queue instead (see `_queued_read_line`, `_make_cancel_check`).
+
+    A daemon thread: a blocking read with nothing left to read it can't
+    be joined cleanly on exit, so it's never explicitly stopped — it just
+    stops mattering once the process (or, in a test, the function call)
+    that reads its queue is done.
+    """
+    line_queue: "queue.Queue" = queue.Queue()
+
+    def _reader() -> None:
+        while True:
+            try:
+                line = input()
+            except (EOFError, StopIteration):
+                # StopIteration alongside EOFError: a test's fake `input`
+                # (an exhausted `iter([...])`) raises this, not EOFError,
+                # once it runs out — equally "nothing more will ever come."
+                line_queue.put(_STDIN_CLOSED)
+                return
+            line_queue.put(line)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    return line_queue
+
+
+def _queued_read_line(line_queue: "queue.Queue") -> Callable[..., str]:
+    """An `input`-compatible substitute that prints the prompt itself,
+    then blocks on ``line_queue`` instead of calling the real `input()` —
+    for any prompt shown once `_start_stdin_reader` already owns stdin."""
+
+    def read_line(prompt: str = "") -> str:
+        print(prompt, end="", flush=True)
+        line = line_queue.get()
+        if line is _STDIN_CLOSED:
+            raise EOFError
+        return line
+
+    return read_line
+
+
+def _make_cancel_check(line_queue: "queue.Queue") -> Callable[[], Optional[str]]:
+    """A `cancel_check` for `ChatSession.send` — see `Agent._run_loop`
+    for exactly when this gets consulted (once per step, between model
+    calls, never mid-flight of a tool call already running).
+
+    Fires the moment a new line is waiting in ``line_queue`` — that line
+    becomes the pending message. EOF mid-turn is deliberately *not*
+    treated as an interrupt: it's put back for the REPL loop's own next
+    read to see, so the in-flight turn runs to its natural end and the
+    session then ends normally on that same EOF, rather than needing a
+    special "interrupted by nothing" case.
+    """
+
+    def cancel_check() -> Optional[str]:
+        try:
+            line = line_queue.get_nowait()
+        except queue.Empty:
+            return None
+        if line is _STDIN_CLOSED:
+            line_queue.put(_STDIN_CLOSED)
+            return None
+        return line
+
+    return cancel_check
+
+
+def _get_next_line(line_queue: "queue.Queue") -> Optional[str]:
+    """Block until a line is available, ``None`` on EOF.
+
+    Polls with a short timeout rather than blocking indefinitely:
+    `_start_stdin_reader`'s thread is the one that actually calls
+    `input()`, so a real terminal's Ctrl-C — delivered by Python only to
+    the main thread — would otherwise have nothing to interrupt here.
+    """
+    while True:
+        try:
+            line = line_queue.get(timeout=0.2)
+        except queue.Empty:
+            continue
+        return None if line is _STDIN_CLOSED else line
 
 
 def _chat_scan(
@@ -870,13 +994,20 @@ def _chat_scan_fix(
     event_log_path: Optional[str],
     mcp_toolset: Optional[MCPToolset],
     auto_approve: bool,
+    read_line: Callable[..., str] = input,
 ) -> str:
     """``/scan-fix <report-path> <finding-id>`` — the same engine
     `compy fix` uses for one finding, reusing this session's own
     interactive approval prompt rather than a separate CLI invocation.
     On a `"fixed"` outcome, updates that finding's status in the report
     in place; `"skipped"`/`"failed"` leave it `"open"`, since nothing
-    actually changed."""
+    actually changed.
+
+    Args:
+        read_line: Passed through to `_interactive_approve` — `_run_chat`
+            supplies its queue-backed substitute, since its background
+            reader thread already owns stdin there.
+    """
     if len(cmd_args) != 2:
         return "Usage: /scan-fix <report-path> <finding-id>"
     report_path, finding_id = cmd_args
@@ -890,7 +1021,7 @@ def _chat_scan_fix(
         # untrusted MCP server's tool.
         if auto_approve and pending.tool_name == "apply_patch":
             return True
-        return _interactive_approve(finding, pending)
+        return _interactive_approve(finding, pending, read_line=read_line)
 
     result = fix_finding(
         finding,
@@ -981,6 +1112,15 @@ def _run_chat(args: argparse.Namespace) -> int:
             stream_state["started"] = True
         print(text, end="", flush=True)
 
+    # One background thread owns stdin for the rest of this session (see
+    # `_start_stdin_reader`) — everything that used to call `input()`
+    # directly reads from this queue instead, so a new line can be
+    # noticed while a turn is still actively running, not just at the
+    # "you> " prompt between turns.
+    line_queue = _start_stdin_reader()
+    queued_read_line = _queued_read_line(line_queue)
+    cancel_check = _make_cancel_check(line_queue)
+
     def _chat_approve_fn(pending: PendingChatApproval) -> bool:
         # --auto-approve only ever concerns apply_patch (task-mode-style
         # autonomy over this session's own file edits); an untrusted MCP
@@ -988,7 +1128,7 @@ def _run_chat(args: argparse.Namespace) -> int:
         # through the real prompt, regardless of this flag.
         if args.auto_approve and pending.tool_name == "apply_patch":
             return True
-        return _interactive_chat_approve(pending)
+        return _interactive_chat_approve(pending, read_line=queued_read_line)
 
     router = _router_from_args(args)
     context_optimizer = _optimizer_from_args(args)
@@ -1011,14 +1151,36 @@ def _run_chat(args: argparse.Namespace) -> int:
             "Chat session started. Type /exit to quit, /cost for running "
             "totals, /scan [path] to scan for issues, /scan-fix <report> "
             "<id> to fix one, /scan-verify <report> <id> to record a "
-            "manual fix, /help to list these again."
+            "manual fix, /help to list these again. While a turn is "
+            "running, type a new message and press Enter to interrupt it "
+            "and redirect — it stops at the next safe point, not "
+            "mid-tool-call."
         )
+        pending_inputs: list[str] = []
         while True:
-            try:
-                user_input = input("\nyou> ").strip()
-            except (EOFError, KeyboardInterrupt):
-                print()
-                break
+            if pending_inputs:
+                # Already known -- either the message that interrupted
+                # the previous turn, or a line the background reader
+                # grabbed ahead of the turn it was meant for (drained
+                # below, so it lands here instead). Skip straight to
+                # processing it rather than blocking for a fresh line.
+                user_input = pending_inputs.pop(0)
+            else:
+                # Printed here, not by the background reader (which calls
+                # the real `input()` with no prompt of its own) -- so it
+                # appears once per turn boundary, exactly where it did
+                # before this reader thread existed, rather than reprinting
+                # while a turn is actively running and interruptible.
+                print("\nyou> ", end="", flush=True)
+                try:
+                    line = _get_next_line(line_queue)
+                except KeyboardInterrupt:
+                    print()
+                    break
+                if line is None:
+                    print()
+                    break
+                user_input = line.strip()
 
             if not user_input:
                 continue
@@ -1071,6 +1233,7 @@ def _run_chat(args: argparse.Namespace) -> int:
                             event_log_path=args.event_log,
                             mcp_toolset=mcp_toolset,
                             auto_approve=args.auto_approve,
+                            read_line=queued_read_line,
                         )
                     )
                     continue
@@ -1089,8 +1252,33 @@ def _run_chat(args: argparse.Namespace) -> int:
                 print(f"Unknown command: {command!r}. Type /help for the list.")
                 continue
 
+            # Anything the reader thread already grabbed ahead of time
+            # (it runs continuously, independent of this loop's own pace)
+            # belongs to a later prompt, not a live interrupt of the turn
+            # about to start — drained here so `cancel_check` only ever
+            # sees a line that arrives while this turn is actually
+            # running, never one that was already waiting before it began.
+            while True:
+                try:
+                    look_ahead = line_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if look_ahead is _STDIN_CLOSED:
+                    line_queue.put(_STDIN_CLOSED)  # let the next real read see it
+                    break
+                pending_inputs.append(look_ahead)
+
             stream_state["started"] = False
-            state = session.send(user_input, approve_fn=_chat_approve_fn)
+            try:
+                state = session.send(
+                    user_input, approve_fn=_chat_approve_fn, cancel_check=cancel_check
+                )
+            except KeyboardInterrupt:
+                # Ctrl-C during an active turn -- a hard stop, distinct
+                # from the type-and-Enter interrupt above. Ends the
+                # session rather than leaving a turn half-resolved.
+                print("\n[Stopped by Ctrl-C]")
+                break
             if session.session_budget_exceeded is not None:
                 # A session-wide ceiling was reached, by this turn or an
                 # earlier one -- no turn was attempted, and none after this
@@ -1098,6 +1286,13 @@ def _run_chat(args: argparse.Namespace) -> int:
                 # further message off the same refusal.
                 print(f"\n[BUDGET_EXCEEDED] {session.session_budget_exceeded}")
                 break
+            if state.status is RunStatus.INTERRUPTED:
+                if stream_state["started"]:
+                    print()  # close whatever was streamed before the interrupt
+                print("\n[Interrupted — continuing with your new message]")
+                print(_format_running_totals(session.summary()))
+                pending_inputs.insert(0, (state.pending_message or "").strip())
+                continue
             if stream_state["started"]:
                 print()  # close the line streamed chunks were printed onto
             elif state.final_answer:

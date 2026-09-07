@@ -329,11 +329,41 @@ class Agent:
         *,
         messages: list[dict[str, Any]],
         step: int,
+        cancel_check: Optional[Callable[[], Optional[str]]] = None,
     ) -> None:
-        """Call the model and resolve tools until the run terminates."""
+        """Call the model and resolve tools until the run terminates.
+
+        Args:
+            cancel_check: Consulted once per iteration, before the next
+                model call — never mid-flight of one already in progress,
+                so a tool call that has started (an `apply_patch`, a
+                `run_command`) always finishes rather than being cut off
+                partway through. Returning a non-``None`` string means
+                "stop now, this is what should happen next": the run
+                halts with `status=RunStatus.INTERRUPTED` and
+                `pending_message` set to that string, rather than
+                continuing to the next step. Only ``run_turn``/
+                ``resume_turn`` ever pass one — see
+                `agentmeshai.chat_mode.ChatSession.send`; `run`/`resume`
+                never do, so task/scan/fix mode and `Orchestrator` never
+                produce this status.
+        """
         tools = self.registry.to_anthropic_tools()
 
         while True:
+            if cancel_check is not None:
+                pending_message = cancel_check()
+                if pending_message is not None:
+                    self._log(
+                        log,
+                        EventType.INTERRUPTED,
+                        {"steps": step, "pending_message": pending_message},
+                        run_id=state.run_id,
+                    )
+                    state.status = RunStatus.INTERRUPTED
+                    state.pending_message = pending_message
+                    return
+
             if step >= self.max_iterations:
                 # Structural backstop, checked before the budget so an
                 # all-unlimited config still terminates.
@@ -866,6 +896,7 @@ class Agent:
         *,
         run_id: Optional[str] = None,
         event_log: Optional[EventLog] = None,
+        cancel_check: Optional[Callable[[], Optional[str]]] = None,
     ) -> RunState:
         """Continue an existing conversation with one new user turn.
 
@@ -890,6 +921,10 @@ class Agent:
                 ``ChatSession``.
             event_log: Log to record into. Supply the session's shared
                 log to keep every turn's events in one place.
+            cancel_check: Consulted before every step this turn takes —
+                see `_run_loop`'s own docstring for exactly when and how.
+                Omit (the default) for a turn that can't be interrupted
+                mid-flight, exactly as before this parameter existed.
 
         Returns:
             This turn's final state. If it pauses for approval
@@ -897,7 +932,10 @@ class Agent:
             :meth:`resume_turn` — passing this same ``messages`` list —
             not :meth:`resume`, which reconstructs a single turn's
             conversation from recorded events and would discard every
-            earlier turn's history a chat session depends on.
+            earlier turn's history a chat session depends on. If it is
+            interrupted (``RunStatus.INTERRUPTED``), `pending_message`
+            carries what should become the next turn — this call does
+            not start it itself.
         """
         messages.append({"role": "user", "content": user_message})
         state = RunState(
@@ -913,7 +951,10 @@ class Agent:
         self._log(log, EventType.AGENT_START, {"goal": user_message}, run_id=state.run_id)
 
         try:
-            self._run_loop(state, log, None, started, messages=messages, step=0)
+            self._run_loop(
+                state, log, None, started, messages=messages, step=0,
+                cancel_check=cancel_check,
+            )
         except (ReplayDivergenceError, ReplayMismatchError):
             raise
         except Exception as exc:  # noqa: BLE001 - recorded as AGENT_ERROR
@@ -935,6 +976,7 @@ class Agent:
         *,
         resolver_note: str = "",
         event_log: Optional[EventLog] = None,
+        cancel_check: Optional[Callable[[], Optional[str]]] = None,
     ) -> RunState:
         """Continue a chat turn that paused for approval.
 
@@ -955,6 +997,8 @@ class Agent:
             resolver_note: Why, recorded on the decision event.
             event_log: Log to continue writing into — pass the same log
                 ``run_turn`` used.
+            cancel_check: See `run_turn` — consulted for every step this
+                resumed turn takes after the gated call is resolved.
 
         Returns:
             The continued turn's final state.
@@ -1097,7 +1141,10 @@ class Agent:
         messages.append({"role": "user", "content": results})
 
         try:
-            self._run_loop(resumed, log, None, started, messages=messages, step=step)
+            self._run_loop(
+                resumed, log, None, started, messages=messages, step=step,
+                cancel_check=cancel_check,
+            )
         except (ReplayDivergenceError, ReplayMismatchError):
             raise
         except Exception as exc:  # noqa: BLE001 - recorded as AGENT_ERROR

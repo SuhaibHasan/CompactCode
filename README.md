@@ -150,7 +150,13 @@ given run configures a `ContextOptimizer`.
   overwriting it — see `merge_findings`), `/scan-fix <report> <id>` (the
   same `fix_finding` engine, this session's own approval prompt), and
   `/scan-verify <report> <id>` (recheck a finding you fixed by hand, and
-  mark it resolved if it actually is).
+  mark it resolved if it actually is). The one mode that can be steered
+  mid-task, unlike `do`/`scan`/`fix`'s fire-and-forget nature: type a new
+  message and press Enter while a turn is actively running to interrupt
+  and redirect it — it stops at the next safe point (never mid-tool-call)
+  via `Agent.run_turn`/`resume_turn`'s new `cancel_check`, fed by one
+  background thread that owns stdin for the whole session so a line can
+  be noticed while a turn is still running, not just between turns.
   → [`docs/chat-mode.md`](docs/chat-mode.md)
 - **MCP integration** — `--mcp-config <file>` on `compy do`, `compy fix`,
   and `compy chat`: connects external
@@ -388,6 +394,12 @@ Known and deliberate, so you can judge whether this fits:
   ahead of time would need an image-parsing dependency this tool
   deliberately doesn't add. Negligible in practice — an ordinary
   screenshot or diagram is nowhere near that resolution.
+- **Mid-run interruption (`compy chat`) is type + Enter, not an instant
+  keypress** — no raw-terminal ESC handling, so a redirect only takes
+  effect once you finish typing it and press Enter, and only ever
+  between steps (after whichever tool call is in flight finishes),
+  never mid-tool-call. `compy do`/`compy scan`/`compy fix` stay
+  fire-and-forget; this exists in chat mode only.
 - **MCP integration is wired into `compy do`, `compy fix`, and
   `compy chat`** — not `compy scan`, whose nodes are deliberately
   read-only by construction. Task mode's resolution policy is blanket,

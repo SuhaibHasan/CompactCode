@@ -10,9 +10,21 @@ decisions are plain callbacks rather than real stdin.
 from __future__ import annotations
 
 import json
+import queue
+import time
+
+import pytest
 
 from agentmeshai.chat_mode import ChatSession, ChatSessionSummary
-from agentmeshai.cli import format_chat_summary, main
+from agentmeshai.cli import (
+    _STDIN_CLOSED,
+    _get_next_line,
+    _make_cancel_check,
+    _queued_read_line,
+    _start_stdin_reader,
+    format_chat_summary,
+    main,
+)
 from agentmeshai.models import RunStatus
 from tests.test_agent import FakeClient, FakeResponse, text_block, tool_use_block
 from tests.test_tools import make_diff
@@ -904,3 +916,137 @@ def test_cli_chat_help_command_lists_the_slash_commands(tmp_path, monkeypatch, c
     assert "/scan [path]" in out
     assert "/scan-fix <report-path> <finding-id>" in out
     assert "/scan-verify <report-path> <finding-id>" in out
+
+
+# ---------------------------------------------------------------------------
+# Mid-run interruption: the stdin-queue helpers
+# ---------------------------------------------------------------------------
+
+
+def test_make_cancel_check_returns_none_on_an_empty_queue() -> None:
+    q: "queue.Queue" = queue.Queue()
+    cancel_check = _make_cancel_check(q)
+
+    assert cancel_check() is None
+
+
+def test_make_cancel_check_returns_a_waiting_line() -> None:
+    q: "queue.Queue" = queue.Queue()
+    q.put("actually, do something else")
+    cancel_check = _make_cancel_check(q)
+
+    assert cancel_check() == "actually, do something else"
+    assert q.empty()  # consumed, not left behind
+
+
+def test_make_cancel_check_puts_eof_back_rather_than_treating_it_as_a_redirect() -> None:
+    q: "queue.Queue" = queue.Queue()
+    q.put(_STDIN_CLOSED)
+    cancel_check = _make_cancel_check(q)
+
+    assert cancel_check() is None  # EOF mid-turn isn't a redirect
+    assert q.get_nowait() is _STDIN_CLOSED  # left for the REPL loop's own read
+
+
+def test_queued_read_line_prints_the_prompt_and_returns_the_queued_line(capsys) -> None:
+    q: "queue.Queue" = queue.Queue()
+    q.put("y")
+    read_line = _queued_read_line(q)
+
+    answer = read_line("Approve? [y/N]: ")
+
+    assert answer == "y"
+    assert capsys.readouterr().out == "Approve? [y/N]: "
+
+
+def test_queued_read_line_raises_eof_on_the_closed_sentinel() -> None:
+    q: "queue.Queue" = queue.Queue()
+    q.put(_STDIN_CLOSED)
+    read_line = _queued_read_line(q)
+
+    with pytest.raises(EOFError):
+        read_line("prompt: ")
+
+
+def test_get_next_line_returns_a_waiting_line() -> None:
+    q: "queue.Queue" = queue.Queue()
+    q.put("hello")
+
+    assert _get_next_line(q) == "hello"
+
+
+def test_get_next_line_returns_none_on_eof() -> None:
+    q: "queue.Queue" = queue.Queue()
+    q.put(_STDIN_CLOSED)
+
+    assert _get_next_line(q) is None
+
+
+def test_start_stdin_reader_feeds_lines_in_order_then_eof(monkeypatch) -> None:
+    inputs = iter(["one", "two"])
+    monkeypatch.setattr("builtins.input", lambda: next(inputs))
+
+    q = _start_stdin_reader()
+
+    assert q.get(timeout=2) == "one"
+    assert q.get(timeout=2) == "two"
+    assert q.get(timeout=2) is _STDIN_CLOSED
+
+
+# ---------------------------------------------------------------------------
+# Mid-run interruption: a real turn, interrupted and redirected
+# ---------------------------------------------------------------------------
+
+
+def test_cli_chat_interrupts_a_running_turn_and_redirects_to_the_new_message(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    project = sample_repo(tmp_path)
+    # The first turn's own single step (a tool call, giving a real gap to
+    # interrupt inside before its *second* step would otherwise ask the
+    # model for a final answer) -- the interrupt lands after this step
+    # completes but before that second call ever happens, so the next
+    # response FakeClient serves is the *redirected* turn's own answer,
+    # not a second response for the abandoned turn.
+    client = FakeClient(
+        [
+            FakeResponse([tool_use_block("tu_1", "read_file", {"path": "notes.txt"})], "tool_use"),
+            FakeResponse([text_block("redirected answer")], "end_turn"),
+        ]
+    )
+
+    def fake_chat_session(project_root, **kwargs):
+        return ChatSession(project_root, client=client, **{k: v for k, v in kwargs.items() if k != "client"})
+
+    monkeypatch.setattr("agentmeshai.cli.ChatSession", fake_chat_session)
+
+    calls = {"count": 0}
+
+    def fake_input(prompt: str = "") -> str:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return "look at notes.txt"
+        if calls["count"] == 2:
+            # A real terminal can't produce this before the first turn's
+            # own first step has actually run -- this sleep stands in for
+            # that real-world separation so the interrupt lands where the
+            # test intends (mid-turn, after the read_file step) rather
+            # than racing ahead of it.
+            time.sleep(0.1)
+            return "never mind, do something else"
+        if calls["count"] == 3:
+            return "/exit"
+        # The reader thread's loop calls input() again immediately after
+        # "/exit" -- this must actually end it (EOFError), or it spins
+        # in a tight, non-blocking loop forever, starving the main
+        # thread of the GIL long after this test itself is done with it.
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    exit_code = main(["chat", "--project-root", str(project), "--auto-approve"])
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "[Interrupted" in out
+    assert "assistant> redirected answer" in out

@@ -341,6 +341,7 @@ class ChatSession:
         user_message: str,
         *,
         approve_fn: Optional[Callable[[PendingChatApproval], bool]] = None,
+        cancel_check: Optional[Callable[[], Optional[str]]] = None,
     ) -> RunState:
         """Send one user turn and run it to completion (resolving any pauses).
 
@@ -353,15 +354,25 @@ class ChatSession:
                 session was built with `auto_approve=True`; a pause with
                 no `approve_fn` given is treated as a rejection rather
                 than left hanging.
+            cancel_check: Consulted before every step this turn takes —
+                see `Agent._run_loop`'s own docstring for exactly when
+                and how. Returning a message mid-turn stops the turn
+                early with `status=RunStatus.INTERRUPTED` and that
+                message on `pending_message`, rather than waiting for
+                the turn to reach a normal stopping point on its own.
+                Omit (the default) for a turn that can't be interrupted,
+                exactly as before this parameter existed — this session
+                does not start the next turn itself either way; that is
+                the caller's job (see `agentmeshai.cli._run_chat`).
 
         Returns:
-            This turn's final state, after resolving every pause it hit.
-            If a session-wide ceiling (cost, turns, or wall-clock) has
-            been reached — by this call or an earlier one — no turn is
-            attempted at all: the returned state has
-            `status=RunStatus.BUDGET_EXCEEDED` and `final_answer=None`,
-            reported plainly rather than silently ignored. See
-            `session_budget_exceeded` for the reason.
+            This turn's final state, after resolving every pause it hit
+            (or stopping early on `cancel_check`). If a session-wide
+            ceiling (cost, turns, or wall-clock) has been reached — by
+            this call or an earlier one — no turn is attempted at all:
+            the returned state has `status=RunStatus.BUDGET_EXCEEDED` and
+            `final_answer=None`, reported plainly rather than silently
+            ignored. See `session_budget_exceeded` for the reason.
         """
         if self.session_budget_exceeded is None:
             try:
@@ -383,7 +394,11 @@ class ChatSession:
         self.turn_count += 1
         run_id = f"turn-{self.turn_count}"
         state = self.agent.run_turn(
-            self.messages, user_message, run_id=run_id, event_log=self.log
+            self.messages,
+            user_message,
+            run_id=run_id,
+            event_log=self.log,
+            cancel_check=cancel_check,
         )
 
         while state.status is RunStatus.WAITING_APPROVAL:
@@ -394,7 +409,11 @@ class ChatSession:
                 else False
             )
             state = self.agent.resume_turn(
-                self.messages, state, approved=approved, event_log=self.log
+                self.messages,
+                state,
+                approved=approved,
+                event_log=self.log,
+                cancel_check=cancel_check,
             )
 
         self._accumulate(state)
