@@ -254,7 +254,7 @@ def test_register_search_tools_via_the_registry_round_trips(project: Path) -> No
 
 def test_register_default_tools_includes_search_tools(project: Path) -> None:
     registry = ToolRegistry()
-    files, shell, search, _ = register_default_tools(registry, project)
+    files, shell, search, _, _ = register_default_tools(registry, project)
 
     assert isinstance(search, SearchTools)
     names = {schema.name for schema in registry.all_schemas()}

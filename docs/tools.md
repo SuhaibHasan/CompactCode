@@ -2,10 +2,10 @@
 
 The first capability built *on* the framework rather than part of it:
 `read_file`, `write_file`, `apply_patch`, `glob_files`, `search_text`,
-`run_command`, and `web_fetch`, registered through the ordinary
-[`ToolRegistry`](registry.md) — nothing about the [agent loop](agent.md),
-executor, cache, or [approval gate](guardrails.md) needed to change to add
-them.
+`run_command`, `web_fetch`, and `read_image`, registered through the
+ordinary [`ToolRegistry`](registry.md) — nothing about the
+[agent loop](agent.md), executor, cache, or
+[approval gate](guardrails.md) needed to change to add them.
 
 ## Registering them
 
@@ -14,13 +14,13 @@ from agentmeshai.registry import ToolRegistry
 from agentmeshai.tools import register_default_tools
 
 registry = ToolRegistry()
-files, shell, search, web = register_default_tools(registry, project_root="/path/to/project")
+files, shell, search, web, image = register_default_tools(registry, project_root="/path/to/project")
 ```
 
-`register_default_tools` registers all seven tools and returns the four
+`register_default_tools` registers all eight tools and returns the five
 objects backing them (`FileEditingTools`, `CommandRunner`, `SearchTools`,
-`WebFetcher`), in case a caller wants to invoke a tool directly — or
-inspect its state — without going through the registry.
+`WebFetcher`, `ImageTools`), in case a caller wants to invoke a tool
+directly — or inspect its state — without going through the registry.
 
 To gate a mutating tool behind human approval, list it in
 [`AgentConfig.requires_approval_for`](agent.md) exactly as any other tool:
@@ -172,6 +172,34 @@ into `compy do`, `compy fix`, and `compy chat` the same as every other
 default tool; not into `compy scan`'s own read-only registry (see
 above).
 
+## `read_image(path)`
+
+Reads an image file — a screenshot, a diagram, a UI mockup checked into
+the repo — and returns it as the one tool result in this repository
+that isn't text: `{"type": "image", "media_type": "image/...", "data":
+"<base64>"}`, recognized by [the agent loop](agent.md#tool-results-text-or-an-image)
+and rendered as a real `image` content block the model actually looks
+at, instead of a wall of stringified base64. Sandboxed to the project
+root exactly like `read_file` (`PathTraversalError` on escape,
+`FileNotFoundError` if `path` doesn't exist).
+
+Supports `jpg`/`jpeg`, `png`, `gif` (first frame only — animations
+aren't supported), and `webp` — everything the Messages API's `image`
+content block accepts — refusing any other extension
+(`UnsupportedImageTypeError`). Refuses a file over `max_image_bytes`
+(default 5MB, `ImageTooLargeError`) before reading it into memory at
+all: the API's own hard ceiling is 10MB *base64-encoded* per image, and
+base64 expands raw bytes by roughly 4/3, so this raw-byte cap leaves
+real headroom rather than cutting it close to a limit this tool doesn't
+independently re-derive.
+
+Not gated behind approval by default — a local file read, same posture
+as `read_file`, no network or write access involved. Registered by
+`register_default_tools`, same as every other default tool; not into
+`compy scan`'s own read-only registry (see above) — a deliberate scope
+boundary matching `web_fetch`'s and MCP's own, not a technical
+limitation (nothing about `read_image` is unsafe there too).
+
 ## Known limitations
 
 - **The result cache doesn't know these tools mutate the filesystem.**
@@ -206,3 +234,11 @@ above).
   or dedupe repeated fetches of the same URL the way `ToolCache` caches
   other tool calls (fetches aren't exempted from that cache, but nothing
   here invalidates it if the page's content changes server-side).
+- **`read_image` doesn't check pixel dimensions, only file size.** The
+  Messages API's hard ceiling is 8000x8000px per image regardless of
+  file size, downscaling everything smaller than that automatically —
+  checking dimensions ahead of time would need an image-parsing
+  dependency this tool deliberately doesn't add (see its own docstring).
+  In practice this is a negligible gap: an ordinary screenshot or
+  diagram is nowhere near that resolution, and the file-size cap alone
+  already rules out most oversized images.

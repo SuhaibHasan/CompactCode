@@ -26,7 +26,7 @@ import urllib.error
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from context_optimizer.cache_control import (
     place_cache_control,
@@ -508,13 +508,18 @@ class Agent:
         """Run a tool_result block's content through the context optimizer.
 
         A no-op — returning ``outcome`` unchanged — when this agent was
-        built without a :attr:`context_optimizer`. The raw, uncompressed
-        result was already logged by :meth:`_log_tool_result` before this
-        runs, so what replay serves back for ``TOOL_RESULT`` is unaffected
-        either way; only what gets appended to the model-facing
-        conversation changes here.
+        built without a :attr:`context_optimizer`, or when ``content``
+        isn't text at all (an `image` content block, from `read_image` —
+        see `_render_tool_result_content`): the optimizer classifies and
+        compresses text, and there is nothing to compress in an image's
+        token cost, which the API itself determines from pixel
+        dimensions, not content length. The raw, uncompressed result was
+        already logged by :meth:`_log_tool_result` before this runs, so
+        what replay serves back for ``TOOL_RESULT`` is unaffected either
+        way; only what gets appended to the model-facing conversation
+        changes here.
         """
-        if self.context_optimizer is None:
+        if self.context_optimizer is None or not isinstance(outcome["content"], str):
             return outcome
         outcome["content"] = self.context_optimizer.compress(
             tool_name=tool_name,
@@ -1069,7 +1074,7 @@ class Agent:
             {
                 "type": "tool_result",
                 "tool_use_id": event.payload.get("tool_use_id"),
-                "content": _stringify(
+                "content": _render_tool_result_content(
                     (event.payload.get("response") or {}).get("error")
                     or (event.payload.get("response") or {}).get("result")
                 ),
@@ -1283,7 +1288,7 @@ class Agent:
                     {
                         "type": "tool_result",
                         "tool_use_id": event.payload.get("tool_use_id"),
-                        "content": _stringify(
+                        "content": _render_tool_result_content(
                             (event.payload.get("response") or {}).get("error")
                             or (event.payload.get("response") or {}).get("result")
                         ),
@@ -1430,11 +1435,53 @@ def _tool_result_block(
     return {
         "type": "tool_result",
         "tool_use_id": tool_use_id,
-        "content": _stringify(
+        "content": _render_tool_result_content(
             result.error if result.error is not None else result.result
         ),
         "is_error": result.error is not None,
     }
+
+
+def _is_image_result(value: Any) -> bool:
+    """Whether ``value`` is `read_image`'s result shape — the one tool
+    result in this repository that isn't text.
+
+    A plain dict, not a dedicated type, so it round-trips through the
+    event log and replay identically to any other tool result (see
+    `agentmeshai.tools.image`'s own docstring) — recognized here purely
+    by shape, the same way `agentmeshai.guardrails.requires_approval`
+    recognizes a gated `ToolResult` by shape rather than a subclass.
+    """
+    return (
+        isinstance(value, dict)
+        and value.get("type") == "image"
+        and isinstance(value.get("media_type"), str)
+        and isinstance(value.get("data"), str)
+    )
+
+
+def _render_tool_result_content(value: Any) -> Union[str, list[dict[str, Any]]]:
+    """Render a raw tool result/error value as the ``content`` a
+    ``tool_result`` block sends back to the model.
+
+    A plain string for everything except `read_image`'s result shape,
+    which becomes a real ``image`` content block instead of stringified
+    base64 JSON — every other tool in this repository returns text or
+    JSON-serializable data, so this is the only value ever routed down
+    the non-string branch.
+    """
+    if _is_image_result(value):
+        return [
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": value["media_type"],
+                    "data": value["data"],
+                },
+            }
+        ]
+    return _stringify(value)
 
 
 def _denial_message(tool_name: str, resolver_note: str) -> str:

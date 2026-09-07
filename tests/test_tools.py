@@ -50,7 +50,7 @@ def make_diff(path: str, before: str, after: str) -> str:
 
 def test_write_file_then_read_file_round_trips(project: Path) -> None:
     registry = ToolRegistry()
-    files, _, _, _ = register_default_tools(registry, project)
+    files, _, _, _, _ = register_default_tools(registry, project)
 
     result = registry.get("write_file")(path="src/greeting.py", content="print('hi')\n")
     assert "greeting.py" in result
@@ -121,7 +121,7 @@ def test_write_file_refuses_absolute_path_outside_root(project: Path) -> None:
 
 def test_apply_patch_applies_a_real_patch_after_read(project: Path) -> None:
     registry = ToolRegistry()
-    files, _, _, _ = register_default_tools(registry, project)
+    files, _, _, _, _ = register_default_tools(registry, project)
     before = "def greet():\n    return 'hi'\n"
     after = "def greet():\n    return 'hello'\n"
     registry.get("write_file")(path="app.py", content=before)
@@ -251,7 +251,7 @@ def test_run_command_runs_with_cwd_set_to_the_project_root(project: Path) -> Non
 
 def test_run_command_truncates_long_output(project: Path) -> None:
     registry = ToolRegistry()
-    _, shell, _, _ = register_default_tools(registry, project)
+    _, shell, _, _, _ = register_default_tools(registry, project)
     shell.max_output_chars = 100
     script = "print('x' * 5000)"
 
@@ -285,7 +285,7 @@ def test_run_command_enforces_timeout(project: Path) -> None:
 
 def test_run_command_uses_default_timeout_when_none_given(project: Path) -> None:
     registry = ToolRegistry()
-    _, shell, _, _ = register_default_tools(registry, project, default_timeout=0.5)
+    _, shell, _, _, _ = register_default_tools(registry, project, default_timeout=0.5)
     script = "import time; time.sleep(5)"
 
     with pytest.raises(CommandTimeoutError):
@@ -394,6 +394,7 @@ def test_register_default_tools_renders_valid_anthropic_tool_schemas(
         "glob_files",
         "search_text",
         "web_fetch",
+        "read_image",
     }
     no_path_param = {"run_command", "glob_files", "search_text", "web_fetch"}
     for schema in registry.to_anthropic_tools():

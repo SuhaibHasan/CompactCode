@@ -189,6 +189,26 @@ A tool call that succeeded *before* the refusal still shows up as an
 ordinary `TOOL_RESULT` in the event log — only the turn that refused is
 treated specially.
 
+### Tool results: text, or an image
+
+A tool's `ToolResult.result` almost always becomes plain text (or
+JSON-serialized data) in the `tool_result` block sent back to the model
+— but one shape is recognized and rendered differently: a dict shaped
+exactly as `{"type": "image", "media_type": "image/...", "data":
+"<base64>"}` (what [`read_image`](tools.md#read_imagepath) returns)
+becomes a real `image` content block instead of stringified base64
+JSON, so the model actually looks at it rather than reading a wall of
+text. Nothing about the tool contract changed to support this — any
+tool can return this shape and get the same treatment; `read_image`
+just happens to be the one this repository ships. Recognized purely by
+the dict's own shape (a plain, JSON-serializable value, not a dedicated
+type), so it round-trips through the event log and replay identically
+to any other tool result — logging, caching, and replay never special-
+case it. A configured [context optimizer](context-optimizer.md) skips
+compressing it too: there is nothing to compress in an image's token
+cost, which the API determines from pixel dimensions, not content
+length.
+
 ## Pausing and resuming
 
 A run that hits a gated tool returns with `status=WAITING_APPROVAL` and the

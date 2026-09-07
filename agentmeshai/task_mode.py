@@ -44,10 +44,12 @@ SYSTEM_PROMPT = (
     "can't do), form a plan, then make your change with apply_patch "
     "(always read_file a file before patching it) or write_file for a "
     "new file. web_fetch can read a URL (documentation, an API "
-    "reference, an issue) if that would help, read-only. Run the "
-    "project's tests or linters with run_command to confirm your change "
-    "is correct before finishing. End with a summary of what you "
-    "changed, why, and what you ran to verify it."
+    "reference, an issue) if that would help, read-only. read_image can "
+    "show you a screenshot, diagram, or UI mockup in the project "
+    "directly, if one is relevant. Run the project's tests or linters "
+    "with run_command to confirm your change is correct before "
+    "finishing. End with a summary of what you changed, why, and what "
+    "you ran to verify it."
 )
 
 

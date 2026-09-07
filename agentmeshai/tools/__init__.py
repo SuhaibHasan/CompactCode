@@ -1,4 +1,4 @@
-"""File-editing, search, and shell tools for the coding-agent build.
+"""File-editing, search, shell, web, and image tools for the coding-agent build.
 
 These are ordinary tools registered through the same
 :class:`~agentmeshai.registry.ToolRegistry` as any other tool — nothing
@@ -20,6 +20,12 @@ from .filesystem import (
     PatchConflictError,
     register_file_editing_tools,
 )
+from .image import (
+    ImageTooLargeError,
+    ImageTools,
+    UnsupportedImageTypeError,
+    register_image_tools,
+)
 from .search import SearchTools, register_search_tools
 from .shell import (
     CommandRunner,
@@ -33,15 +39,19 @@ __all__ = [
     "CommandRunner",
     "CommandTimeoutError",
     "FileEditingTools",
+    "ImageTooLargeError",
+    "ImageTools",
     "PathEscapesSandboxError",
     "PathTraversalError",
     "PatchConflictError",
     "SearchTools",
+    "UnsupportedImageTypeError",
     "WebFetchError",
     "WebFetcher",
     "register_command_tool",
     "register_default_tools",
     "register_file_editing_tools",
+    "register_image_tools",
     "register_search_tools",
     "register_web_tools",
 ]
@@ -55,10 +65,11 @@ def register_default_tools(
     confine_command_paths: bool = False,
     search_max_results: int = 200,
     web_timeout: float = 15.0,
+    max_image_bytes: int = 5_000_000,
     replace: bool = False,
-) -> tuple[FileEditingTools, CommandRunner, SearchTools, WebFetcher]:
+) -> tuple[FileEditingTools, CommandRunner, SearchTools, WebFetcher, ImageTools]:
     """Register read_file, write_file, apply_patch, run_command, glob_files,
-    search_text, and web_fetch.
+    search_text, web_fetch, and read_image.
 
     Args:
         registry: Registry to register into.
@@ -77,13 +88,16 @@ def register_default_tools(
             ``search_text`` as :class:`SearchTools`'s ``max_results``.
         web_timeout: Passed through to ``web_fetch`` as
             :class:`~agentmeshai.tools.web.WebFetcher`'s ``timeout``.
+        max_image_bytes: Passed through to ``read_image`` as
+            :class:`~agentmeshai.tools.image.ImageTools`'s
+            ``max_image_bytes``.
         replace: Passed through to each ``registry.register`` call.
 
     Returns:
-        The ``(FileEditingTools, CommandRunner, SearchTools, WebFetcher)``
-        instances backing the registered tools, so a caller (a test, or
-        an agent factory that wants to share state across a run) can
-        invoke them directly without going through the registry.
+        The ``(FileEditingTools, CommandRunner, SearchTools, WebFetcher,
+        ImageTools)`` instances backing the registered tools, so a caller
+        (a test, or an agent factory that wants to share state across a
+        run) can invoke them directly without going through the registry.
     """
     files = register_file_editing_tools(registry, project_root, replace=replace)
     shell = register_command_tool(
@@ -97,4 +111,7 @@ def register_default_tools(
         registry, project_root, max_results=search_max_results, replace=replace
     )
     web = register_web_tools(registry, timeout=web_timeout, replace=replace)
-    return files, shell, search, web
+    image = register_image_tools(
+        registry, project_root, max_image_bytes=max_image_bytes, replace=replace
+    )
+    return files, shell, search, web, image
