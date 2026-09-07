@@ -1,6 +1,6 @@
 # Task mode — `agentmeshai.task_mode`, `agentmeshai.cli`
 
-`agent do "<task description>"` — the first CLI command built on this
+`compy do "<task description>"` — the first CLI command built on this
 repository. It's the single-agent tool-use loop
 ([`agent.md`](agent.md)) exactly as it already existed, pointed at Step 1's
 file-editing/shell tools ([`tools.md`](tools.md)), with Step 2's context
@@ -13,7 +13,7 @@ root, and turns the resulting `RunState` into a summary.
 ## Usage
 
 ```bash
-agent do "Add a docstring to the parse_config function" --project-root ./myproject
+compy do "Add a docstring to the parse_config function" --project-root ./myproject
 ```
 
 ```

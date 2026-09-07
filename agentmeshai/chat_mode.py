@@ -1,4 +1,4 @@
-"""Chat mode: `agent chat` — an interactive, persistent REPL.
+"""Chat mode: `compy chat` — an interactive, persistent REPL.
 
 Unlike task/scan/fix mode, this is not one run to completion — it is the
 same single-agent loop (:class:`~agentmeshai.agent.Agent`, Step 4's
@@ -235,7 +235,7 @@ class ChatSession:
             time_fn: Clock used for `summary().duration_seconds`,
                 injectable for tests.
             stream_callback: When set, called with each text delta as a
-                turn's answer arrives, for a live-typing UI (`agent chat`'s
+                turn's answer arrives, for a live-typing UI (`compy chat`'s
                 CLI is the intended caller, via its `--stream` flag).
                 Omitted (the default) means a turn's text arrives all at
                 once when `send()` returns, exactly as before streaming

@@ -17,7 +17,7 @@ dev = [
 ]
 
 [project.scripts]
-agent = "agentmeshai.cli:main"
+compy = "agentmeshai.cli:main"
 
 [build-system]
 requires = ["setuptools>=68.0"]

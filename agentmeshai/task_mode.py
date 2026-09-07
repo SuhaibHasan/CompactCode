@@ -1,6 +1,6 @@
 """Task mode: a single coding task, start to finish.
 
-``run_task`` is the engine behind the ``agent do "<task description>"`` CLI
+``run_task`` is the engine behind the ``compy do "<task description>"`` CLI
 command (see :mod:`agentmeshai.cli`): the single-agent tool-use loop
 already proven by :class:`~agentmeshai.agent.Agent`, wired to Step 1's
 file-editing/shell tools, and optionally Step 2's context optimizer and

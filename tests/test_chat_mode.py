@@ -1,5 +1,5 @@
 """Integration tests for chat mode (Step 7): `ChatSession` and the
-`agent chat` REPL.
+`compy chat` REPL.
 
 The build sequence's own spec: simulate a short multi-turn session (2-3
 user inputs) and confirm context/history persists correctly across

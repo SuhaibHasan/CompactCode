@@ -10,15 +10,15 @@ at a real codebase.
 `apply_patch`, `run_command`), a context optimizer that compresses
 oversized tool output before it reaches the model, a model router that
 chooses which provider handles each call, and four CLI commands built
-on all three — `agent do "<task>"` (single-agent), `agent scan [path]`
-(a parallel task-graph code review), `agent fix <finding-id>`
-(approval-gated fixes for what scan found), and `agent chat`
+on all three — `compy do "<task>"` (single-agent), `compy scan [path]`
+(a parallel task-graph code review), `compy fix <finding-id>`
+(approval-gated fixes for what scan found), and `compy chat`
 (a persistent, multi-turn REPL) — are what's here so far. This completes
 the full build sequence; see [Build sequence](#build-sequence) below.
 
 ```bash
 pip install -e ".[dev]"
-agent do "Add a docstring to the parse_config function" --project-root ./myproject
+compy do "Add a docstring to the parse_config function" --project-root ./myproject
 ```
 
 ## Why agentmeshai as the foundation
@@ -85,14 +85,14 @@ given run configures a `ContextOptimizer`.
   compatible one real-world OpenAI and DeepSeek both fit) mean the agent
   loop never knows which provider actually answered a call.
   → [`docs/router.md`](docs/router.md)
-- **Task mode** — the `agent do "<task>"` CLI command: a sane default
+- **Task mode** — the `compy do "<task>"` CLI command: a sane default
   per-task budget (overridable via flags), Step 1's tools wired through
   Step 2's optimizer and Step 3's router, and a completion summary —
   files changed, commands run and their exit codes, tokens used, and an
   estimated cost. A hit budget is reported plainly, never silently
   exceeded or dressed up as success.
   → [`docs/task-mode.md`](docs/task-mode.md)
-- **Scan mode** — the `agent scan [path]` CLI command: a hand-wired
+- **Scan mode** — the `compy scan [path]` CLI command: a hand-wired
   scan/aggregate/report task graph over `Orchestrator` (not the
   single-agent loop — reviewing N independent files is genuinely
   parallel work), scan nodes that are read-only *by construction*
@@ -102,7 +102,7 @@ given run configures a `ContextOptimizer`.
   stats reported first and prominently — this is the highest-token-
   volume mode in the repo.
   → [`docs/scan-mode.md`](docs/scan-mode.md)
-- **Fix mode** — `agent fix <finding-id>` / `agent fix --all --file <path>`:
+- **Fix mode** — `compy fix <finding-id>` / `compy fix --all --file <path>`:
   reads a scan finding, proposes exactly one patch through the same
   single-agent loop task mode uses, and pauses on the framework's own
   approval gate — no parallel confirmation mechanism — showing the real
@@ -111,7 +111,7 @@ given run configures a `ContextOptimizer`.
   both `failed`, distinctly explained) is computed from the run's own
   events, not the model's self-report.
   → [`docs/fix-mode.md`](docs/fix-mode.md)
-- **Chat mode** — `agent chat`: a persistent, multi-turn REPL built on two
+- **Chat mode** — `compy chat`: a persistent, multi-turn REPL built on two
   new `Agent` methods (`run_turn`/`resume_turn`) that hold the conversation
   in a live, in-memory message list instead of `run`/`resume`'s
   one-run-at-a-time, reconstruct-from-events model — so a later turn can
@@ -156,24 +156,24 @@ tests as the checkpoint before the next step depends on it:
   (real request/response translation, unit-tested against a fake
   transport — no real OpenAI/DeepSeek key available to verify against
   the actual services yet).
-- **Step 4 — Coding agent: task mode.** Done — `agent do "<task>"`,
+- **Step 4 — Coding agent: task mode.** Done — `compy do "<task>"`,
   a sane default budget (`$2.00` / 30 steps / 10 minutes, overridable),
   Step 1's tools wired through Step 2's optimizer (on by default for this
   CLI) and Step 3's router (opt-in via `--router-settings`), and a
   completion summary (files changed, commands run, tokens, estimated
   cost) that reports a hit budget plainly rather than continuing past it.
-- **Step 5 — Coding agent: scan mode.** Done — `agent scan [path]`, a
+- **Step 5 — Coding agent: scan mode.** Done — `compy scan [path]`, a
   hand-wired scan/aggregate/report task graph over `Orchestrator`
   (parallel scan nodes, read-only by construction), Python-assigned
   finding ids, `findings.json` for a later fix step, and compression
   stats reported first and prominently in the CLI output.
 - **Step 6 — Coding agent: fix flow (approval-gated).** Done —
-  `agent fix <finding-id>` / `agent fix --all --file <path>`, one
+  `compy fix <finding-id>` / `compy fix --all --file <path>`, one
   finding at a time through the single-agent loop, `apply_patch` gated
   behind the framework's existing approval mechanism (no parallel
   confirmation logic), outcome (fixed/skipped/failed) computed from the
   run's own events rather than trusted from the model.
-- **Step 7 — Coding agent: chat mode.** Done — `agent chat`, a persistent
+- **Step 7 — Coding agent: chat mode.** Done — `compy chat`, a persistent
   REPL built on two new `Agent` methods (`run_turn`/`resume_turn`) that
   keep the conversation in a live message list across turns rather than
   reconstructing it from a single run's events; file edits still pause on
@@ -198,7 +198,7 @@ Known and deliberate, so you can judge whether this fits:
   once retries are exhausted the run still ends `FAILED` exactly as
   before. See [`docs/agent.md`](docs/agent.md).
 - **Streaming exists only on the direct Anthropic path** (`Agent`'s
-  `stream_callback`, on by default in `agent chat` via `--stream`).
+  `stream_callback`, on by default in `compy chat` via `--stream`).
   `task`/`scan`/`fix` mode don't wire it in (no live UI to stream to), and
   it silently does nothing once a router is configured — no
   `ProviderAdapter` has a streaming counterpart to `.call()`. A
@@ -212,7 +212,7 @@ Known and deliberate, so you can judge whether this fits:
   small team, not a substitute for a message queue at real concurrency.
   See [`docs/guardrails.md`](docs/guardrails.md#persisting-across-a-restart-db_path).
   (No CLI command in this repo constructs an `ApprovalManager` yet —
-  `agent chat`/`agent fix` resolve approvals synchronously in-process via
+  `compy chat`/`compy fix` resolve approvals synchronously in-process via
   `Agent.resume()`/`resume_turn()` directly; this is a library-level
   capability for an async approval workflow built on top.)
 - **Budget ceilings bound new work, not work in flight.** A concurrent wave
@@ -222,7 +222,7 @@ Known and deliberate, so you can judge whether this fits:
 - **`run_command` sandboxes by working directory only, by default** — it
   is not a container or chroot, so a command naming an absolute path
   outside the project root is not blocked at the tool layer unless you
-  opt in. `--confine-command-paths` (`agent do`/`agent fix`/`agent chat`)
+  opt in. `--confine-command-paths` (`compy do`/`compy fix`/`compy chat`)
   adds a check: every path-shaped argument, including the command name
   itself, must resolve inside the project root, or the call is refused
   before it ever runs. Off by default, and a heuristic — it can reject a
@@ -269,7 +269,7 @@ Known and deliberate, so you can judge whether this fits:
   (`UnknownModelError`) the first time a router is pointed at one of
   those models; a model routed to that isn't in this table still does
   raise rather than silently reporting a wrong cost.
-- **`agent do` defaults `--optimize` to on** — a CLI-level product
+- **`compy do` defaults `--optimize` to on** — a CLI-level product
   default, not a change to the framework's own neutrality (`Agent`'s own
   `context_optimizer` constructor argument still defaults to `None`/off).
   `--no-optimize` opts back out per invocation.
@@ -292,8 +292,8 @@ Known and deliberate, so you can judge whether this fits:
   model proposes a second patch after the first decision (approved or
   rejected), that's reported `failed` rather than prompting again —
   keeps the interactive flow bounded, but a finding that genuinely needs
-  iteration isn't handled by one `agent fix` invocation.
-- **`agent fix --yes` auto-approves every patch without prompting.** A
+  iteration isn't handled by one `compy fix` invocation.
+- **`compy fix --yes` auto-approves every patch without prompting.** A
   real escape hatch for scripting, not a safe default — it bypasses the
   entire point of this build step (human review of the exact diff
   before it applies) and nothing stops it from being used on every
@@ -314,7 +314,7 @@ Known and deliberate, so you can judge whether this fits:
   Once reached, the session refuses every further turn and reports why,
   in the same summary a session that ended normally prints. See
   [`docs/chat-mode.md`](docs/chat-mode.md).
-- **`agent chat --auto-approve` is the same trade-off as `agent fix --yes`**
+- **`compy chat --auto-approve` is the same trade-off as `compy fix --yes`**
   — a real escape hatch, not a safe default, and it applies for the whole
   session rather than one call.
 

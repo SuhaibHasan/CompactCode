@@ -1,4 +1,4 @@
-"""End-to-end tests for task mode (Step 4): `run_task` and the `agent do` CLI.
+"""End-to-end tests for task mode (Step 4): `run_task` and the `compy do` CLI.
 
 The build sequence's own spec: a small sample repo with a deliberately
 introduced simple task, run task mode against it, assert the file was

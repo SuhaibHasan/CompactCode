@@ -1,6 +1,6 @@
 # Fix mode — `agentmeshai.fix_mode`
 
-`agent fix <finding-id>` / `agent fix --all --file <path>` — applies a
+`compy fix <finding-id>` / `compy fix --all --file <path>` — applies a
 scan finding's fix, but only after a human approves the exact diff. This
 is [`agent.md`](agent.md)'s single-agent loop again, the same engine
 [`task-mode.md`](task-mode.md) uses, one finding at a time, with
@@ -31,8 +31,8 @@ exactly as designed.
 ## Usage
 
 ```bash
-agent scan ./myproject                    # produces findings.json
-agent fix F3 --project-root ./myproject   # or: agent fix --all --file auth.py
+compy scan ./myproject                    # produces findings.json
+compy fix F3 --project-root ./myproject   # or: compy fix --all --file auth.py
 ```
 
 ```
@@ -85,7 +85,7 @@ run's own events — never just the model's self-report:
 | `--yes` | off | Auto-approve every patch — see above. |
 | `--max-cost`, `--max-steps`, `--max-wall-clock` | `1.0` / `10` / `180` | Per-finding budget ceilings (not a total across all findings). |
 | `--confine-command-paths` | off | Refuse a `run_command` call whose arguments (including the command name) resolve outside `--project-root`. See [`task-mode.md`](task-mode.md#flags). |
-| `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `agent do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
+| `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `compy do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
 
 ## Known limitations
 
@@ -94,7 +94,7 @@ run's own events — never just the model's self-report:
   not prompt again — that finding is reported `failed` rather than
   opening a second round. Keeps the interactive flow bounded and
   predictable; a finding that genuinely needs iteration isn't handled in
-  one `agent fix` invocation.
+  one `compy fix` invocation.
 - **`--yes` is a real escape hatch, not a safe default.** It exists for
   scripting/CI, and bypasses the entire point of this build step (human
   review of the exact diff before it applies). Nothing in fix mode stops

@@ -1,4 +1,4 @@
-"""Scan mode: `agent scan [path]` — a task-graph code review.
+"""Scan mode: `compy scan [path]` — a task-graph code review.
 
 Unlike task mode (one agent looping over one goal), scan mode is
 genuinely parallel work, so it uses
@@ -14,7 +14,7 @@ Scan nodes are read-only by construction, not just by prompt: they are
 built with a registry holding nothing but ``read_file`` — the model is
 never even offered ``write_file``/``apply_patch``/``run_command``, so it
 cannot modify anything even if it tried. Scan mode never applies fixes;
-that is a later build step's job (``agent fix``), reading the
+that is a later build step's job (``compy fix``), reading the
 ``findings.json`` this one produces.
 """
 

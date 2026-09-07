@@ -21,10 +21,10 @@ For end-to-end runnable programs, see [`../examples/`](../examples/).
 | [`tools.md`](tools.md) | `agentmeshai.tools` | `read_file`, `write_file`, `apply_patch` (hash-checked conflict detection), `run_command` (sandboxed, timeout-enforced, output-truncated) |
 | [`context-optimizer.md`](context-optimizer.md) | `agentmeshai.context_compression` | Compresses oversized tool results before they reach the model, toggleable per run, replay-safe (including the LLM-fallback path), one JSONL metrics line per tool call |
 | [`router.md`](router.md) | `agentmeshai.router` | Config-driven provider/model selection per call, manual override, a hard refusal (never a silent fallback) for non-US-hosted providers without opt-in, thin uniform provider adapters (Anthropic, OpenAI-compatible), one JSONL metrics line per call |
-| [`task-mode.md`](task-mode.md) | `agentmeshai.task_mode`, `agentmeshai.cli` | The `agent do "<task>"` CLI command: a sane default budget, Step 1's tools wired to Step 2's optimizer and Step 3's router, and a summary of files changed, commands run, tokens, and cost |
-| [`scan-mode.md`](scan-mode.md) | `agentmeshai.scan_mode` | The `agent scan [path]` CLI command: a hand-wired scan/aggregate/report task graph over `Orchestrator`, read-only scan nodes, Python-assigned finding ids, and `findings.json` for a later fix step |
-| [`fix-mode.md`](fix-mode.md) | `agentmeshai.fix_mode` | The `agent fix <finding-id>` / `agent fix --all --file <path>` CLI commands: one finding at a time through the single-agent loop, `apply_patch` gated behind the framework's own approval mechanism, outcomes (fixed/skipped/failed) computed from the run's own events rather than the model's self-report |
-| [`chat-mode.md`](chat-mode.md) | `agentmeshai.chat_mode`, `agentmeshai.cli` | The `agent chat` CLI command: a persistent, multi-turn REPL built on `Agent`'s new `run_turn`/`resume_turn` methods, history that survives across turns in a live in-memory message list, the same approval gate as fix mode (multiple pauses per turn allowed), and running token/cost totals via `/cost` and a session summary on exit |
+| [`task-mode.md`](task-mode.md) | `agentmeshai.task_mode`, `agentmeshai.cli` | The `compy do "<task>"` CLI command: a sane default budget, Step 1's tools wired to Step 2's optimizer and Step 3's router, and a summary of files changed, commands run, tokens, and cost |
+| [`scan-mode.md`](scan-mode.md) | `agentmeshai.scan_mode` | The `compy scan [path]` CLI command: a hand-wired scan/aggregate/report task graph over `Orchestrator`, read-only scan nodes, Python-assigned finding ids, and `findings.json` for a later fix step |
+| [`fix-mode.md`](fix-mode.md) | `agentmeshai.fix_mode` | The `compy fix <finding-id>` / `compy fix --all --file <path>` CLI commands: one finding at a time through the single-agent loop, `apply_patch` gated behind the framework's own approval mechanism, outcomes (fixed/skipped/failed) computed from the run's own events rather than the model's self-report |
+| [`chat-mode.md`](chat-mode.md) | `agentmeshai.chat_mode`, `agentmeshai.cli` | The `compy chat` CLI command: a persistent, multi-turn REPL built on `Agent`'s new `run_turn`/`resume_turn` methods, history that survives across turns in a live in-memory message list, the same approval gate as fix mode (multiple pauses per turn allowed), and running token/cost totals via `/cost` and a session summary on exit |
 
 ## Reading order
 
@@ -73,11 +73,11 @@ agentmeshai/
   orchestrator.py     # Orchestrator, TaskNode — the multi-agent DAG
   context_compression.py  # ContextOptimizer — wires context_optimizer into the loop, replay-safely
   router.py           # ModelRouter, RouterSettings, ProviderAdapter, AnthropicAdapter, OpenAICompatibleAdapter
-  task_mode.py         # run_task, TaskSummary — the `agent do` engine
-  scan_mode.py          # run_scan, Finding, ScanSummary — the `agent scan` engine
-  fix_mode.py           # run_fix, fix_finding, FixSummary — the `agent fix` engine
-  chat_mode.py          # ChatSession, ChatSessionSummary — the `agent chat` engine
-  cli.py                # argparse entry point installed as the `agent` console script
+  task_mode.py         # run_task, TaskSummary — the `compy do` engine
+  scan_mode.py          # run_scan, Finding, ScanSummary — the `compy scan` engine
+  fix_mode.py           # run_fix, fix_finding, FixSummary — the `compy fix` engine
+  chat_mode.py          # ChatSession, ChatSessionSummary — the `compy chat` engine
+  cli.py                # argparse entry point installed as the `compy` console script
   tools/
     filesystem.py     # FileEditingTools — read_file, write_file, apply_patch
     shell.py           # CommandRunner — run_command

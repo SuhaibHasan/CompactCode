@@ -1,6 +1,6 @@
 # Scan mode — `agentmeshai.scan_mode`
 
-`agent scan [path]` — a code review over an entire directory, using
+`compy scan [path]` — a code review over an entire directory, using
 [`Orchestrator`](orchestrator.md)'s task graph instead of the single-agent
 loop [`task-mode.md`](task-mode.md) uses. Reviewing N independent files is
 genuinely parallel work, which is exactly what an `Orchestrator` is for;
@@ -44,7 +44,7 @@ when it isn't, only in a rounding-error way (see Limitations).
 ## Usage
 
 ```bash
-agent scan ./myproject --pattern "**/*.py" --max-files 20
+compy scan ./myproject --pattern "**/*.py" --max-files 20
 ```
 
 ```
@@ -88,7 +88,7 @@ anywhere else in this repo.
 ]
 ```
 
-This is the machine-readable contract a later build step (`agent fix`)
+This is the machine-readable contract a later build step (`compy fix`)
 reads findings from. Scan mode never applies a suggested fix itself —
 only reports it.
 
@@ -101,7 +101,7 @@ only reports it.
 | `--max-files` | `20` | Cap on scan nodes — one node per file, so this bounds cost. |
 | `--max-cost` | `3.0` (USD) | Orchestration-level budget ceiling, on top of each node's own small one. |
 | `--findings-json` | `findings.json` | Where to write the machine-readable output. |
-| `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `agent do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
+| `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `compy do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
 
 ## Known limitations
 

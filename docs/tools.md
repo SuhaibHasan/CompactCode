@@ -77,7 +77,7 @@ Not a container or chroot: by default, a command naming an absolute path
 outside the project root is not blocked at this layer — only `cwd` is
 confined. Pass `confine_paths=True` to `CommandRunner`/
 `register_command_tool`/`register_default_tools` (or `--confine-command-
-paths` on `agent do`/`agent fix`/`agent chat`) for a check on top: every
+paths` on `compy do`/`compy fix`/`compy chat`) for a check on top: every
 argument that looks like a path (contains a separator, or is `.`/`..`) —
 including the command name itself — is resolved against the project root
 and the whole call is refused (`PathEscapesSandboxError`) if any one

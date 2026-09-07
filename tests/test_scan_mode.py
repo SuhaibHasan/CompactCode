@@ -1,5 +1,5 @@
 """End-to-end tests for scan mode (Step 5): the scan/aggregate/report task
-graph, `run_scan`, and the `agent scan` CLI.
+graph, `run_scan`, and the `compy scan` CLI.
 
 Scan nodes run concurrently (it's a task graph precisely because this is
 genuinely parallel work), so — following this repo's own established

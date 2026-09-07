@@ -1,6 +1,6 @@
 # Chat mode — `agentmeshai.chat_mode`
 
-`agent chat` — an interactive, persistent REPL. Unlike every other mode in
+`compy chat` — an interactive, persistent REPL. Unlike every other mode in
 this repository, this is not one run to completion: it is
 [`agent.md`](agent.md)'s single-agent loop wrapped in a session that keeps
 the conversation going across turns, so a later turn can refer back to an
@@ -29,7 +29,7 @@ the thin wrapper built on top of the two.
 ## Usage
 
 ```bash
-agent chat --project-root ./myproject
+compy chat --project-root ./myproject
 ```
 
 ```
@@ -136,7 +136,7 @@ which one and its values at the breach.
 
 ## Streaming
 
-`agent chat` prints each turn's answer as it arrives by default, rather
+`compy chat` prints each turn's answer as it arrives by default, rather
 than waiting for the whole response — the "assistant> " prefix appears
 on the first chunk of actual text, so a turn that streams nothing (a
 tool-only turn, a refusal, a session-budget refusal that never attempts a
@@ -185,7 +185,7 @@ trip (a session that hit its turn ceiling doesn't un-trip just because no
 more turns are being counted against it). The refused turn comes back
 with `status=RunStatus.BUDGET_EXCEEDED` and `final_answer=None`, exactly
 like a per-turn budget breach reads, and `session.session_budget_exceeded`
-holds the reason for the rest of the session's life. `agent chat`'s REPL
+holds the reason for the rest of the session's life. `compy chat`'s REPL
 prints that reason and stops prompting rather than bounce every further
 message off the same refusal.
 
@@ -208,7 +208,7 @@ exact guard rather than inventing session-specific wording.
 | `--session-max-turns` | `200` | Turn ceiling for the whole session. `0` or negative disables it. |
 | `--session-max-wall-clock` | `14400.0` (4h) | Wall-clock ceiling for the whole session, in seconds. `0` or negative disables it. |
 | `--confine-command-paths` | off | Refuse a `run_command` call whose arguments (including the command name) resolve outside `--project-root`. See [`task-mode.md`](task-mode.md#flags). |
-| `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `agent do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
+| `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `compy do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
 
 ## Known limitations
 

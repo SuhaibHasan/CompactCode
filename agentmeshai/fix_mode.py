@@ -1,4 +1,4 @@
-"""Fix mode: `agent fix <finding-id>` / `agent fix --all --file <path>`.
+"""Fix mode: `compy fix <finding-id>` / `compy fix --all --file <path>`.
 
 The same single-agent tool-use loop task mode uses, one finding at a
 time, with `apply_patch` marked as requiring approval — the fix is

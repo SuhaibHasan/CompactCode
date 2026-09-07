@@ -1,5 +1,5 @@
 """End-to-end tests for fix mode (Step 6): `fix_finding`/`run_fix` and the
-`agent fix` CLI.
+`compy fix` CLI.
 
 The build sequence's own spec: load a finding, simulate approval, confirm
 the file was patched and tests re-run; then simulate rejection and

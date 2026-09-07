@@ -1,10 +1,10 @@
-"""Command-line entry point: the ``agent`` console script.
+"""Command-line entry point: the ``compy`` console script.
 
 Thin argument-parsing and formatting layer over
-:func:`agentmeshai.task_mode.run_task` (``agent do``),
-:func:`agentmeshai.scan_mode.run_scan` (``agent scan``),
-:func:`agentmeshai.fix_mode.run_fix` (``agent fix``), and
-:class:`agentmeshai.chat_mode.ChatSession` (``agent chat``) — nothing
+:func:`agentmeshai.task_mode.run_task` (``compy do``),
+:func:`agentmeshai.scan_mode.run_scan` (``compy scan``),
+:func:`agentmeshai.fix_mode.run_fix` (``compy fix``), and
+:class:`agentmeshai.chat_mode.ChatSession` (``compy chat``) — nothing
 here decides how a task gets done, a scan gets run, a fix gets approved,
 or a chat turn gets resolved; it only turns CLI flags into those
 functions' arguments and their summary dataclasses/state back into
@@ -66,9 +66,9 @@ __all__ = [
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level ``agent`` CLI parser."""
+    """Build the top-level ``compy`` CLI parser."""
     parser = argparse.ArgumentParser(
-        prog="agent", description="A coding agent built on agentmeshai."
+        prog="compy", description="A coding agent built on agentmeshai."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_do_subcommand(subparsers)
@@ -151,7 +151,7 @@ def _optimizer_from_args(args: argparse.Namespace) -> Optional[ContextOptimizer]
 
 
 # ---------------------------------------------------------------------------
-# `agent do`
+# `compy do`
 # ---------------------------------------------------------------------------
 
 
@@ -254,7 +254,7 @@ def _run_do(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# `agent scan`
+# `compy scan`
 # ---------------------------------------------------------------------------
 
 
@@ -375,7 +375,7 @@ def _run_scan(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# `agent fix`
+# `compy fix`
 # ---------------------------------------------------------------------------
 
 
@@ -405,7 +405,7 @@ def _add_fix_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         "--findings-json",
         default="findings.json",
         metavar="PATH",
-        help="Findings file produced by `agent scan` (default: findings.json).",
+        help="Findings file produced by `compy scan` (default: findings.json).",
     )
     parser.add_argument(
         "--project-root",
@@ -526,7 +526,7 @@ def _run_fix(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# `agent chat`
+# `compy chat`
 # ---------------------------------------------------------------------------
 
 
