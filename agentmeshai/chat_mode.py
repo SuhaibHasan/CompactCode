@@ -25,6 +25,7 @@ from .agent import Agent
 from .context_compression import ContextOptimizer
 from .event_log import EventLog
 from .guardrails import BudgetExceededError, BudgetGuard
+from .mcp_integration import MCPToolset
 from .models import AgentConfig, EventType, RunState, RunStatus
 from .registry import ToolRegistry
 from .router import ModelRouter
@@ -77,20 +78,39 @@ SYSTEM_PROMPT = (
 
 @dataclass
 class PendingChatApproval:
-    """A proposed ``apply_patch`` call the session paused on, mid-turn.
+    """A gated tool call the session paused on, mid-turn.
+
+    Not just ``apply_patch`` — any gated tool can pause a turn, including
+    an untrusted MCP server's tool (see ``mcp_toolset``, gated by
+    default). ``path``/``diff`` are kept as convenience properties over
+    ``params`` for the ``apply_patch`` case specifically, since that was
+    this dataclass's original (and still most common) shape; an
+    ``approve_fn`` handling other tools should branch on ``tool_name``
+    and read ``params`` directly instead.
 
     Attributes:
         tool_use_id: Internal id of the gated call.
-        path: File the patch would modify.
-        diff: The proposed unified-diff patch body.
+        tool_name: Name of the gated tool, e.g. ``"apply_patch"`` or an
+            MCP tool's registered name (``mcp__<server>__<tool>``).
+        params: The call's raw arguments, whatever shape that tool takes.
         reasoning: The model's own text alongside the gated call, if it
             included any.
     """
 
     tool_use_id: str
-    path: str
-    diff: str
+    tool_name: str
+    params: dict[str, Any]
     reasoning: str
+
+    @property
+    def path(self) -> str:
+        """``params["path"]`` — meaningful for ``apply_patch``/``write_file``."""
+        return self.params.get("path", "")
+
+    @property
+    def diff(self) -> str:
+        """``params["diff"]`` — meaningful for ``apply_patch`` specifically."""
+        return self.params.get("diff", "")
 
 
 @dataclass
@@ -126,11 +146,12 @@ class ChatSessionSummary:
 
 
 def _extract_pending_approval(state: RunState) -> Optional[PendingChatApproval]:
-    """Read the diff, path, and any co-occurring reasoning off a paused turn.
+    """Read the tool name, params, and any co-occurring reasoning off a
+    paused turn — whatever tool it gated, not just ``apply_patch``.
 
-    The same reconstruction :mod:`agentmeshai.fix_mode` does for its own
-    findings — kept as a separate, small copy here rather than a shared
-    import, since the two modules' pending-approval shapes differ
+    A similar reconstruction to what :mod:`agentmeshai.fix_mode` does for
+    its own findings — kept as a separate, small copy here rather than a
+    shared import, since the two modules' pending-approval shapes differ
     (fix mode's carries no ``tool_use_id`` a caller needs; a chat session
     has no finding to attach one to).
     """
@@ -145,6 +166,7 @@ def _extract_pending_approval(state: RunState) -> Optional[PendingChatApproval]:
     by_id = {e.id: e for e in events}
     call_event = by_id.get(approval.parent_event_id or "")
     tool_use_id = call_event.payload.get("tool_use_id", "") if call_event else ""
+    tool_name = approval.payload.get("tool_name", "")
     params = approval.payload.get("params") or {}
 
     reasoning = ""
@@ -161,8 +183,8 @@ def _extract_pending_approval(state: RunState) -> Optional[PendingChatApproval]:
 
     return PendingChatApproval(
         tool_use_id=tool_use_id,
-        path=params.get("path", ""),
-        diff=params.get("diff", ""),
+        tool_name=tool_name,
+        params=params,
         reasoning=reasoning,
     )
 
@@ -198,6 +220,7 @@ class ChatSession:
         time_fn: Callable[[], float] = time.monotonic,
         stream_callback: Optional[Callable[[str], None]] = None,
         confine_command_paths: bool = False,
+        mcp_toolset: Optional[MCPToolset] = None,
     ) -> None:
         """Start a session.
 
@@ -245,11 +268,27 @@ class ChatSession:
             confine_command_paths: Passed through to
                 :func:`~agentmeshai.tools.register_default_tools` — see
                 `task_mode.run_task`'s matching argument.
+            mcp_toolset: An already-connected
+                :class:`~agentmeshai.mcp_integration.MCPToolset` (built
+                and `.connect()`-ed by the caller — a CLI, typically),
+                whose tools are registered onto this session's registry.
+                Every tool from a server not marked `trusted` in its
+                settings is added to `requires_approval_for`,
+                independent of `auto_approve` — an external server is a
+                different trust decision than "auto-approve my own file
+                edits," kept separate on purpose. This session does not
+                own the toolset's lifecycle: the caller is responsible
+                for calling `mcp_toolset.close()` once the session ends
+                (`ChatSession.close()` does not close it either, for the
+                same reason — a toolset the caller connected may outlive
+                one session).
         """
         registry = ToolRegistry()
         register_default_tools(
             registry, project_root, confine_command_paths=confine_command_paths
         )
+        if mcp_toolset is not None:
+            mcp_toolset.register(registry)
 
         self.config = AgentConfig(
             name="chat",
@@ -258,7 +297,10 @@ class ChatSession:
             max_steps=max_steps,
             max_cost_usd=max_cost_usd,
             max_wall_clock_seconds=max_wall_clock_seconds,
-            requires_approval_for=[] if auto_approve else ["apply_patch"],
+            requires_approval_for=(
+                ([] if auto_approve else ["apply_patch"])
+                + (mcp_toolset.gated_tool_names if mcp_toolset is not None else [])
+            ),
             model_override=model if router is not None else None,
         )
         self.agent = Agent(

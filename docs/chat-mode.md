@@ -93,14 +93,17 @@ session = ChatSession(
 
 state = session.send(
     "add a docstring to load()",
-    approve_fn=lambda pending: True,  # called once per apply_patch pause
+    approve_fn=lambda pending: True,  # called once per gated-tool pause
 )
 print(session.summary())
 ```
 
 `send()` calls `Agent.run_turn(self.messages, user_message, ...)`, then, for
 as long as the turn comes back `WAITING_APPROVAL`, extracts the pending
-patch's path/diff/reasoning off the paused state and calls
+call's tool name, params, and reasoning off the paused state (`pending.path`/
+`pending.diff` are convenience properties over `params` for the
+`apply_patch` case specifically — see [`mcp.md`](mcp.md) for the other
+tool this generalizes to) and calls
 `agent.resume_turn(self.messages, state, approved=approve_fn(pending), ...)`.
 Unlike fix mode's one-approval-per-finding limit, a single chat turn can
 pause more than once (`read_file` then `apply_patch` on one file, then the
@@ -208,7 +211,23 @@ exact guard rather than inventing session-specific wording.
 | `--session-max-turns` | `200` | Turn ceiling for the whole session. `0` or negative disables it. |
 | `--session-max-wall-clock` | `14400.0` (4h) | Wall-clock ceiling for the whole session, in seconds. `0` or negative disables it. |
 | `--confine-command-paths` | off | Refuse a `run_command` call whose arguments (including the command name) resolve outside `--project-root`. See [`task-mode.md`](task-mode.md#flags). |
+| `--mcp-config` | off | Path to an MCP settings JSON file connecting one or more MCP servers' tools into this session. Every tool from a server not marked `trusted` is gated, independent of `--auto-approve`. See [`mcp.md`](mcp.md). |
 | `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `compy do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
+
+## MCP tools
+
+`--mcp-config` connects one or more external [MCP](https://modelcontextprotocol.io)
+servers' tools into the session, registered onto the same `ToolRegistry`
+as `read_file`/`apply_patch`/etc. — an MCP tool's result is logged,
+cached, gated, and replayed exactly like any other tool's. Every tool
+from a server not marked `trusted` in the config is approval-gated by
+default, through the same `PendingChatApproval`/`approve_fn` mechanism
+`apply_patch` already pauses on — generalized here to show a tool name
+and its raw arguments for anything that isn't `apply_patch` specifically,
+since there's no diff to render. See [`mcp.md`](mcp.md) for the full
+picture: settings file shape, the trust model, why this is chat-mode-only
+for now, and the sync/async bridge that makes it work in a framework
+that's otherwise synchronous end to end.
 
 ## Known limitations
 
@@ -224,7 +243,10 @@ exact guard rather than inventing session-specific wording.
   resumed from a different process the way a paused `run()` can.
 - **`--auto-approve` is a real escape hatch, not a safe default** — same
   trade-off as fix mode's `--yes`: it bypasses the human review this build
-  step exists to provide, for the whole session, not just one call.
+  step exists to provide, for the whole session, not just one call. It
+  only ever concerns `apply_patch`, though — it does not also open the
+  gate for an untrusted MCP server's tools, which are a separate trust
+  decision controlled by that server's own `trusted` setting.
 - **Streaming silently does nothing with a router configured.** No
   `ProviderAdapter` has a streaming counterpart, so `--stream` (on by
   default) has no visible effect once `--router-settings` is also given —

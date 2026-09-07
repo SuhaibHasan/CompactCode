@@ -14,6 +14,7 @@ readable output.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from typing import Optional, Sequence
 
@@ -39,6 +40,7 @@ from .fix_mode import (
     load_findings,
     run_fix,
 )
+from .mcp_integration import MCPSettings, MCPToolset
 from .router import ModelRouter, RouterSettings
 from .scan_mode import (
     DEFAULT_MAX_COST_USD as SCAN_DEFAULT_MAX_COST_USD,
@@ -148,6 +150,24 @@ def _router_from_args(args: argparse.Namespace) -> Optional[ModelRouter]:
 
 def _optimizer_from_args(args: argparse.Namespace) -> Optional[ContextOptimizer]:
     return ContextOptimizer(metrics_path=args.metrics) if args.optimize else None
+
+
+def _mcp_toolset_from_args(args: argparse.Namespace) -> Optional[MCPToolset]:
+    """Build and connect an `MCPToolset` from `--mcp-config`, or `None`.
+
+    Connects eagerly, here, so a misconfigured or unreachable server is
+    reported before anything else about the run starts — never silently
+    offering fewer tools than configured. The caller owns the returned
+    toolset's lifecycle and must call `.close()` once done with it
+    (`_run_chat` does this in a `finally`).
+    """
+    mcp_config = getattr(args, "mcp_config", None)
+    if not mcp_config:
+        return None
+    settings = MCPSettings.from_file(mcp_config)
+    toolset = MCPToolset(settings)
+    toolset.connect()
+    return toolset
 
 
 # ---------------------------------------------------------------------------
@@ -612,19 +632,45 @@ def _add_chat_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         f"(default: {CHAT_DEFAULT_SESSION_MAX_WALL_CLOCK_SECONDS}; pass "
         "0 or a negative value to disable).",
     )
+    parser.add_argument(
+        "--mcp-config",
+        default=None,
+        metavar="PATH",
+        help="Path to an MCP settings JSON file (see mcp_settings.example.json) "
+        "connecting one or more MCP servers' tools into this session. Every "
+        "tool from a server not marked \"trusted\" is approval-gated, "
+        "independent of --auto-approve. Requires the optional `mcp` package "
+        "(`pip install agentmeshai[mcp]`).",
+    )
     _add_command_confinement_arg(parser)
     _add_router_and_optimizer_args(parser)
 
 
 def _interactive_chat_approve(pending: PendingChatApproval) -> bool:
-    """The real approval gate: show the diff and reasoning, ask on stdin."""
-    print("\n--- Proposed patch ---")
-    print(f"File: {pending.path}")
-    if pending.reasoning:
-        print(f"Reasoning: {pending.reasoning}")
-    print("Diff:")
-    print(pending.diff)
-    answer = input("Approve this patch? [y/N]: ").strip().lower()
+    """The real approval gate: show what's pending and its reasoning, ask on stdin.
+
+    `apply_patch` keeps its own diff-focused rendering (the shape this
+    prompt originally had); any other gated tool — most commonly an
+    untrusted MCP server's — gets a generic one showing its name and raw
+    arguments instead, since there's no diff to show.
+    """
+    if pending.tool_name == "apply_patch":
+        print("\n--- Proposed patch ---")
+        print(f"File: {pending.path}")
+        if pending.reasoning:
+            print(f"Reasoning: {pending.reasoning}")
+        print("Diff:")
+        print(pending.diff)
+        prompt = "Approve this patch? [y/N]: "
+    else:
+        print("\n--- Proposed tool call ---")
+        print(f"Tool: {pending.tool_name}")
+        if pending.reasoning:
+            print(f"Reasoning: {pending.reasoning}")
+        print("Arguments:")
+        print(json.dumps(pending.params, indent=2, default=str))
+        prompt = "Approve this tool call? [y/N]: "
+    answer = input(prompt).strip().lower()
     return answer in ("y", "yes")
 
 
@@ -693,54 +739,68 @@ def _run_chat(args: argparse.Namespace) -> int:
             stream_state["started"] = True
         print(text, end="", flush=True)
 
-    session = ChatSession(
-        args.project_root,
-        router=_router_from_args(args),
-        context_optimizer=_optimizer_from_args(args),
-        model=args.model,
-        auto_approve=args.auto_approve,
-        event_log_path=args.event_log,
-        stream_callback=_print_stream_chunk if args.stream else None,
-        confine_command_paths=args.confine_command_paths,
-        **budget_kwargs,
-    )
-    approve_fn = (lambda pending: True) if args.auto_approve else _interactive_chat_approve
+    def _chat_approve_fn(pending: PendingChatApproval) -> bool:
+        # --auto-approve only ever concerns apply_patch (task-mode-style
+        # autonomy over this session's own file edits); an untrusted MCP
+        # server's tool is a different trust decision and always goes
+        # through the real prompt, regardless of this flag.
+        if args.auto_approve and pending.tool_name == "apply_patch":
+            return True
+        return _interactive_chat_approve(pending)
 
-    print("Chat session started. Type /exit to quit, /cost for running totals.")
-    while True:
-        try:
-            user_input = input("\nyou> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
+    mcp_toolset = _mcp_toolset_from_args(args)
+    try:
+        session = ChatSession(
+            args.project_root,
+            router=_router_from_args(args),
+            context_optimizer=_optimizer_from_args(args),
+            model=args.model,
+            auto_approve=args.auto_approve,
+            event_log_path=args.event_log,
+            stream_callback=_print_stream_chunk if args.stream else None,
+            confine_command_paths=args.confine_command_paths,
+            mcp_toolset=mcp_toolset,
+            **budget_kwargs,
+        )
 
-        if not user_input:
-            continue
-        if user_input in ("/exit", "/quit"):
-            break
-        if user_input == "/cost":
+        print("Chat session started. Type /exit to quit, /cost for running totals.")
+        while True:
+            try:
+                user_input = input("\nyou> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+
+            if not user_input:
+                continue
+            if user_input in ("/exit", "/quit"):
+                break
+            if user_input == "/cost":
+                print(_format_running_totals(session.summary()))
+                continue
+
+            stream_state["started"] = False
+            state = session.send(user_input, approve_fn=_chat_approve_fn)
+            if session.session_budget_exceeded is not None:
+                # A session-wide ceiling was reached, by this turn or an
+                # earlier one -- no turn was attempted, and none after this
+                # would be either, so stop prompting rather than bounce every
+                # further message off the same refusal.
+                print(f"\n[BUDGET_EXCEEDED] {session.session_budget_exceeded}")
+                break
+            if stream_state["started"]:
+                print()  # close the line streamed chunks were printed onto
+            elif state.final_answer:
+                print(f"\nassistant> {state.final_answer}")
+            elif state.status.value != "COMPLETE":
+                print(f"\n[{state.status.value}] This turn did not complete normally.")
             print(_format_running_totals(session.summary()))
-            continue
 
-        stream_state["started"] = False
-        state = session.send(user_input, approve_fn=approve_fn)
-        if session.session_budget_exceeded is not None:
-            # A session-wide ceiling was reached, by this turn or an
-            # earlier one -- no turn was attempted, and none after this
-            # would be either, so stop prompting rather than bounce every
-            # further message off the same refusal.
-            print(f"\n[BUDGET_EXCEEDED] {session.session_budget_exceeded}")
-            break
-        if stream_state["started"]:
-            print()  # close the line streamed chunks were printed onto
-        elif state.final_answer:
-            print(f"\nassistant> {state.final_answer}")
-        elif state.status.value != "COMPLETE":
-            print(f"\n[{state.status.value}] This turn did not complete normally.")
-        print(_format_running_totals(session.summary()))
-
-    print("\n" + format_chat_summary(session.summary()))
-    return 0
+        print("\n" + format_chat_summary(session.summary()))
+        return 0
+    finally:
+        if mcp_toolset is not None:
+            mcp_toolset.close()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

@@ -126,6 +126,17 @@ given run configures a `ContextOptimizer`.
   wide budget ceilings on top of the per-turn ones, and a session summary
   (turns, files touched, tokens, cost, duration, any hit budget) on exit.
   → [`docs/chat-mode.md`](docs/chat-mode.md)
+- **MCP integration** — `compy chat --mcp-config <file>`: connects
+  external [MCP](https://modelcontextprotocol.io) servers' tools onto the
+  same `ToolRegistry` this repository's own tools use — namespaced
+  (`mcp__<server>__<tool>`), approval-gated by default (independent of
+  `--auto-approve`, a separate trust decision), and replay-safe with zero
+  special-casing anywhere in the agent loop. A background-thread sync/
+  async bridge lets a plain synchronous tool function be what's actually
+  registered, in a framework that's otherwise synchronous end to end.
+  Wired into chat mode only for now — the one mode with both a human
+  watching in real time and a working approval-resolution loop.
+  → [`docs/mcp.md`](docs/mcp.md)
 
 ## Documentation
 
@@ -320,12 +331,26 @@ Known and deliberate, so you can judge whether this fits:
 - **`compy chat --auto-approve` is the same trade-off as `compy fix --yes`**
   — a real escape hatch, not a safe default, and it applies for the whole
   session rather than one call.
+- **MCP integration is wired into `compy chat` only.** Task mode has no
+  approval-resolution loop at all (an untrusted MCP tool call would just
+  hang it forever), and fix mode's approval display is hard-wired around
+  an `apply_patch` diff specifically. Extending either is real, undone
+  follow-up work, not a limitation of the client itself. Only the stdio
+  transport is supported — no remote HTTP/SSE MCP server yet. See
+  [`docs/mcp.md`](docs/mcp.md) for the rest (namespacing, the trust
+  model, non-text content becoming a placeholder string, one call at a
+  time per server connection).
 
 ## Installing
 
 ```bash
 pip install -e ".[dev]"
 ```
+
+`[dev]` includes everything needed to run the full test suite, including
+the optional `mcp` extra (for [MCP integration](docs/mcp.md)). For just
+the CLI, `pip install -e .`; add MCP support on its own with
+`pip install -e ".[mcp]"`.
 
 ## Running tests
 
