@@ -78,6 +78,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _add_command_confinement_arg(parser: argparse.ArgumentParser) -> None:
+    """`--confine-command-paths`: shared by every mode that registers
+    run_command (do/fix/chat — scan mode's read-only nodes never do)."""
+    parser.add_argument(
+        "--confine-command-paths",
+        action="store_true",
+        help="Refuse a run_command call whose arguments (including the "
+        "command name itself) resolve outside --project-root. Off by "
+        "default: it's a heuristic over shell-word-split tokens, not "
+        "real filesystem mediation, and can reject a legitimate absolute "
+        "path along with a malicious one. See docs/tools.md.",
+    )
+
+
 def _add_router_and_optimizer_args(parser: argparse.ArgumentParser) -> None:
     """Flags shared by every mode: routing, compression, recording."""
     parser.add_argument(
@@ -173,6 +187,7 @@ def _add_do_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         help="Wall-clock time ceiling, in seconds "
         f"(default: {DEFAULT_MAX_WALL_CLOCK_SECONDS}).",
     )
+    _add_command_confinement_arg(parser)
     _add_router_and_optimizer_args(parser)
 
 
@@ -231,6 +246,7 @@ def _run_do(args: argparse.Namespace) -> int:
         context_optimizer=_optimizer_from_args(args),
         model=args.model,
         event_log_path=args.event_log,
+        confine_command_paths=args.confine_command_paths,
         **budget_kwargs,
     )
     print(format_summary(summary))
@@ -424,6 +440,7 @@ def _add_fix_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         help="Wall-clock time ceiling per finding, in seconds "
         f"(default: {FIX_DEFAULT_MAX_WALL_CLOCK_SECONDS}).",
     )
+    _add_command_confinement_arg(parser)
     _add_router_and_optimizer_args(parser)
 
 
@@ -501,6 +518,7 @@ def _run_fix(args: argparse.Namespace) -> int:
         context_optimizer=_optimizer_from_args(args),
         model=args.model,
         event_log_path=args.event_log,
+        confine_command_paths=args.confine_command_paths,
         **budget_kwargs,
     )
     print(format_fix_summary(summary))
@@ -594,6 +612,7 @@ def _add_chat_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         f"(default: {CHAT_DEFAULT_SESSION_MAX_WALL_CLOCK_SECONDS}; pass "
         "0 or a negative value to disable).",
     )
+    _add_command_confinement_arg(parser)
     _add_router_and_optimizer_args(parser)
 
 
@@ -682,6 +701,7 @@ def _run_chat(args: argparse.Namespace) -> int:
         auto_approve=args.auto_approve,
         event_log_path=args.event_log,
         stream_callback=_print_stream_chunk if args.stream else None,
+        confine_command_paths=args.confine_command_paths,
         **budget_kwargs,
     )
     approve_fn = (lambda pending: True) if args.auto_approve else _interactive_chat_approve

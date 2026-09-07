@@ -20,12 +20,18 @@ from .filesystem import (
     PatchConflictError,
     register_file_editing_tools,
 )
-from .shell import CommandRunner, CommandTimeoutError, register_command_tool
+from .shell import (
+    CommandRunner,
+    CommandTimeoutError,
+    PathEscapesSandboxError,
+    register_command_tool,
+)
 
 __all__ = [
     "CommandRunner",
     "CommandTimeoutError",
     "FileEditingTools",
+    "PathEscapesSandboxError",
     "PathTraversalError",
     "PatchConflictError",
     "register_command_tool",
@@ -39,6 +45,7 @@ def register_default_tools(
     project_root: Union[str, Path],
     *,
     default_timeout: float = 30.0,
+    confine_command_paths: bool = False,
     replace: bool = False,
 ) -> tuple[FileEditingTools, CommandRunner]:
     """Register read_file, write_file, apply_patch, and run_command.
@@ -48,6 +55,14 @@ def register_default_tools(
         project_root: Directory every tool call is sandboxed to.
         default_timeout: Default timeout for ``run_command`` when a call
             doesn't supply one.
+        confine_command_paths: Passed through to ``run_command`` as
+            :class:`~agentmeshai.tools.shell.CommandRunner`'s
+            ``confine_paths`` — see its docstring. ``read_file``/
+            ``write_file``/``apply_patch`` already refuse a path outside
+            ``project_root`` unconditionally (:class:`PathTraversalError`);
+            this is the same guarantee for ``run_command``'s free-form
+            arguments, opt-in because it is a heuristic over shell-word-
+            split tokens rather than a single well-typed path parameter.
         replace: Passed through to each ``registry.register`` call.
 
     Returns:
@@ -58,6 +73,10 @@ def register_default_tools(
     """
     files = register_file_editing_tools(registry, project_root, replace=replace)
     shell = register_command_tool(
-        registry, project_root, default_timeout=default_timeout, replace=replace
+        registry,
+        project_root,
+        default_timeout=default_timeout,
+        confine_paths=confine_command_paths,
+        replace=replace,
     )
     return files, shell

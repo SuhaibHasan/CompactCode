@@ -207,6 +207,7 @@ exact guard rather than inventing session-specific wording.
 | `--session-max-cost` | `20.0` | USD budget ceiling for the whole session, on top of the per-turn one. `0` or negative disables it. |
 | `--session-max-turns` | `200` | Turn ceiling for the whole session. `0` or negative disables it. |
 | `--session-max-wall-clock` | `14400.0` (4h) | Wall-clock ceiling for the whole session, in seconds. `0` or negative disables it. |
+| `--confine-command-paths` | off | Refuse a `run_command` call whose arguments (including the command name) resolve outside `--project-root`. See [`task-mode.md`](task-mode.md#flags). |
 | `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `agent do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
 
 ## Known limitations

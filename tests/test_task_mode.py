@@ -256,9 +256,34 @@ def test_cli_main_invokes_run_task_and_prints_summary(tmp_path, monkeypatch, cap
     assert captured_kwargs["max_cost_usd"] == 0.50
     assert captured_kwargs["context_optimizer"] is None
     assert captured_kwargs["router"] is None
+    assert captured_kwargs["confine_command_paths"] is False  # off unless asked for
     out = capsys.readouterr().out
     assert "Status: COMPLETE" in out
     assert "calc.py" in out
+
+
+def test_cli_confine_command_paths_flag_reaches_run_task(tmp_path, monkeypatch) -> None:
+    project = sample_repo(tmp_path)
+    captured_kwargs = {}
+
+    def fake_run_task(task_description, project_root, **kwargs):
+        captured_kwargs.update(kwargs)
+        return TaskSummary(
+            status="COMPLETE",
+            final_answer="ok",
+            files_changed=[],
+            commands_run=[],
+            total_input_tokens=1,
+            total_output_tokens=1,
+            total_cost_usd=0.0001,
+            budget_exceeded=False,
+        )
+
+    monkeypatch.setattr("agentmeshai.cli.run_task", fake_run_task)
+
+    main(["do", "task", "--project-root", str(project), "--confine-command-paths"])
+
+    assert captured_kwargs["confine_command_paths"] is True
 
 
 def test_cli_main_returns_nonzero_when_not_complete(monkeypatch) -> None:

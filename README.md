@@ -219,9 +219,16 @@ Known and deliberate, so you can judge whether this fits:
   can overshoot by up to the cost of the calls already running.
 - **No async.** Concurrency is threads.
 - **Cost figures are list-price estimates**, not billed amounts.
-- **`run_command` sandboxes by working directory only** — it is not a
-  container or chroot, so a command naming an absolute path outside the
-  project root is not blocked at the tool layer.
+- **`run_command` sandboxes by working directory only, by default** — it
+  is not a container or chroot, so a command naming an absolute path
+  outside the project root is not blocked at the tool layer unless you
+  opt in. `--confine-command-paths` (`agent do`/`agent fix`/`agent chat`)
+  adds a check: every path-shaped argument, including the command name
+  itself, must resolve inside the project root, or the call is refused
+  before it ever runs. Off by default, and a heuristic — it can reject a
+  legitimate absolute path along with a malicious one, and doesn't parse
+  a path embedded in a single `--flag=/some/path` token. See
+  [`docs/tools.md`](docs/tools.md#run_commandcmd-timeoutnone).
 - **The tool result cache is not invalidation-aware of file-editing tools.**
   A `read_file` or `run_command` call is cached by name and arguments like
   any other tool; if the same call is made again with identical arguments

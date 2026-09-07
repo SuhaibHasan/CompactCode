@@ -73,8 +73,25 @@ chaining. Each stream is truncated past `max_output_chars` (default
 stopgap pending the context optimizer (a later build step) that will
 compress tool output properly instead of just capping its length.
 
-Not a container or chroot: a command naming an absolute path outside the
-project root is not blocked at this layer.
+Not a container or chroot: by default, a command naming an absolute path
+outside the project root is not blocked at this layer — only `cwd` is
+confined. Pass `confine_paths=True` to `CommandRunner`/
+`register_command_tool`/`register_default_tools` (or `--confine-command-
+paths` on `agent do`/`agent fix`/`agent chat`) for a check on top: every
+argument that looks like a path (contains a separator, or is `.`/`..`) —
+including the command name itself — is resolved against the project root
+and the whole call is refused (`PathEscapesSandboxError`) if any one
+resolves outside it. Off by default, because it is a heuristic over
+shell-word-split tokens rather than real filesystem mediation: it can
+reject a legitimate absolute-path invocation (a system Python, say) along
+with a malicious one, and it does not parse a path embedded inside a
+single `--flag=/some/path` token. A bare word with no separator (a flag,
+a test name, a `-k` expression) is never treated as a path and is always
+left alone. This is the same conceptual guarantee `read_file`/
+`write_file`/`apply_patch` already provide unconditionally via
+`PathTraversalError` — applied here to `run_command`'s free-form argv
+instead of a single well-typed path parameter, which is also exactly why
+it can't be as precise or as safe a default.
 
 ## Known limitations
 

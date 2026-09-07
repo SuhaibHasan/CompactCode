@@ -97,6 +97,7 @@ def run_task(
     max_wall_clock_seconds: float = DEFAULT_MAX_WALL_CLOCK_SECONDS,
     event_log_path: Optional[Union[str, Path]] = None,
     run_id: Optional[str] = None,
+    confine_command_paths: bool = False,
 ) -> TaskSummary:
     """Run one task-mode session: explore, edit, verify, summarize.
 
@@ -128,6 +129,12 @@ def run_task(
         event_log_path: JSONL file to record this run to, for later
             replay. Recording is skipped when omitted.
         run_id: Id for this run. Generated when omitted.
+        confine_command_paths: Passed through to
+            :func:`~agentmeshai.tools.register_default_tools` as
+            ``confine_command_paths`` — refuses a ``run_command`` call
+            whose arguments resolve outside ``project_root``. Off by
+            default; see ``CommandRunner.confine_paths`` for exactly what
+            this heuristic does and does not catch.
 
     Returns:
         A summary of what happened, regardless of whether the task
@@ -135,7 +142,9 @@ def run_task(
         never raised or silently treated as success.
     """
     registry = ToolRegistry()
-    register_default_tools(registry, project_root)
+    register_default_tools(
+        registry, project_root, confine_command_paths=confine_command_paths
+    )
 
     config = AgentConfig(
         name="task-mode",

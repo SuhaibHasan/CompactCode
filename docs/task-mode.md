@@ -45,6 +45,7 @@ printed as if the task succeeded.
 | `--max-cost` | `2.0` (USD) | Hard budget ceiling — the "sane default per-task budget," override per invocation. |
 | `--max-steps` | `30` | Hard ceiling on reasoning/tool-call steps. |
 | `--max-wall-clock` | `600` (seconds) | Hard ceiling on wall-clock run time. |
+| `--confine-command-paths` | off | Refuse a `run_command` call whose arguments (including the command name) resolve outside `--project-root`. Heuristic, not real filesystem mediation — see [`tools.md`](tools.md#run_commandcmd-timeoutnone). |
 | `--router-settings PATH` | off | Enables `ModelRouter` from a settings file (see [`router.md`](router.md)). |
 | `--optimize` / `--no-optimize` | on | Toggles `ContextOptimizer`. On by default *for this CLI specifically* — a product-level default, not a change to the framework's own neutrality (`Agent(context_optimizer=...)` still defaults to `None`/off). |
 | `--event-log PATH` | off | Records the run for later replay. |

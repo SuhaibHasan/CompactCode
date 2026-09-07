@@ -196,6 +196,7 @@ class ChatSession:
         event_log_path: Optional[Union[str, Path]] = None,
         time_fn: Callable[[], float] = time.monotonic,
         stream_callback: Optional[Callable[[str], None]] = None,
+        confine_command_paths: bool = False,
     ) -> None:
         """Start a session.
 
@@ -240,9 +241,14 @@ class ChatSession:
                 once when `send()` returns, exactly as before streaming
                 existed. Only applies without `router` configured — see
                 `Agent`'s own `stream_callback` for why.
+            confine_command_paths: Passed through to
+                :func:`~agentmeshai.tools.register_default_tools` — see
+                `task_mode.run_task`'s matching argument.
         """
         registry = ToolRegistry()
-        register_default_tools(registry, project_root)
+        register_default_tools(
+            registry, project_root, confine_command_paths=confine_command_paths
+        )
 
         self.config = AgentConfig(
             name="chat",

@@ -17,6 +17,7 @@ import pytest
 from agentmeshai.registry import ToolRegistry
 from agentmeshai.tools import (
     CommandTimeoutError,
+    PathEscapesSandboxError,
     PathTraversalError,
     PatchConflictError,
     register_default_tools,
@@ -289,6 +290,88 @@ def test_run_command_uses_default_timeout_when_none_given(project: Path) -> None
 
     with pytest.raises(CommandTimeoutError):
         registry.get("run_command")(cmd=f"{sys.executable} -c \"{script}\"")
+
+
+# ---------------------------------------------------------------------------
+# run_command — confine_paths (opt-in path confinement)
+# ---------------------------------------------------------------------------
+
+
+def test_confine_paths_is_off_by_default(project: Path) -> None:
+    """The existing, documented behavior: an absolute path outside the
+    project root is not blocked unless confine_paths is turned on."""
+    registry = ToolRegistry()
+    register_default_tools(registry, project)
+
+    result = registry.get("run_command")(cmd="ls /")
+
+    assert result["returncode"] == 0  # ran for real -- nothing refused it
+
+
+def test_confine_paths_refuses_an_absolute_path_outside_the_root(project: Path) -> None:
+    registry = ToolRegistry()
+    register_default_tools(registry, project, confine_command_paths=True)
+
+    with pytest.raises(PathEscapesSandboxError, match="/etc/passwd"):
+        registry.get("run_command")(cmd="cat /etc/passwd")
+
+
+def test_confine_paths_refuses_traversal_out_of_the_root(project: Path) -> None:
+    registry = ToolRegistry()
+    register_default_tools(registry, project, confine_command_paths=True)
+
+    with pytest.raises(PathEscapesSandboxError):
+        registry.get("run_command")(cmd="cat ../../etc/passwd")
+
+
+def test_confine_paths_refuses_an_absolute_executable_outside_the_root(
+    project: Path,
+) -> None:
+    """The command name itself is checked too, not just its arguments."""
+    registry = ToolRegistry()
+    register_default_tools(registry, project, confine_command_paths=True)
+
+    with pytest.raises(PathEscapesSandboxError):
+        registry.get("run_command")(cmd=f"{sys.executable} -c \"print(1)\"")
+
+
+def test_confine_paths_allows_a_relative_path_inside_the_root(project: Path) -> None:
+    (project / "src" / "notes.txt").write_text("hello\n")
+    registry = ToolRegistry()
+    register_default_tools(registry, project, confine_command_paths=True)
+
+    # "src/notes.txt" contains a separator, so _looks_like_path checks it --
+    # unlike a bare "notes.txt", which the next test covers instead.
+    result = registry.get("run_command")(cmd="cat src/notes.txt")
+
+    assert result["returncode"] == 0
+    assert "hello" in result["stdout"]
+
+
+def test_confine_paths_allows_a_bare_word_with_no_separator(project: Path) -> None:
+    """A flag or plain word never gets treated as a path, even when it
+    happens to name a real absolute-path-only concept like a Python
+    module -- only tokens containing a path separator are checked."""
+    registry = ToolRegistry()
+    register_default_tools(registry, project, confine_command_paths=True)
+
+    result = registry.get("run_command")(cmd="echo hello")
+
+    assert result["returncode"] == 0
+    assert result["stdout"].strip() == "hello"
+
+
+def test_confine_paths_never_actually_runs_the_refused_command(project: Path) -> None:
+    """The refusal happens before subprocess.run -- proven by a marker
+    file the command would have created if it had actually executed."""
+    registry = ToolRegistry()
+    register_default_tools(registry, project, confine_command_paths=True)
+    marker = project.parent / "escaped.txt"
+
+    with pytest.raises(PathEscapesSandboxError):
+        registry.get("run_command")(cmd=f"touch {marker}")
+
+    assert not marker.exists()
 
 
 # ---------------------------------------------------------------------------

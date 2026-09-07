@@ -300,6 +300,34 @@ def test_cli_fix_single_finding_by_id(tmp_path, monkeypatch) -> None:
     assert [f.id for f in captured["findings"]] == ["F1"]
     # --yes builds an auto-approving callback.
     assert captured["approve_fn"](make_finding(), None) is True
+    assert captured["confine_command_paths"] is False  # off unless asked for
+
+
+def test_cli_confine_command_paths_flag_reaches_run_fix(tmp_path, monkeypatch) -> None:
+    findings_path = tmp_path / "findings.json"
+    findings_path.write_text(json.dumps([make_finding().to_dict()]))
+    captured = {}
+
+    def fake_run_fix(findings, project_root, **kwargs):
+        captured.update(kwargs)
+        return FixSummary(results=[])
+
+    monkeypatch.setattr("agentmeshai.cli.run_fix", fake_run_fix)
+
+    main(
+        [
+            "fix",
+            "F1",
+            "--findings-json",
+            str(findings_path),
+            "--project-root",
+            str(tmp_path),
+            "--yes",
+            "--confine-command-paths",
+        ]
+    )
+
+    assert captured["confine_command_paths"] is True
 
 
 def test_cli_fix_unknown_finding_id_errors(tmp_path) -> None:

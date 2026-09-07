@@ -240,6 +240,7 @@ def fix_finding(
     max_steps: int = DEFAULT_MAX_STEPS,
     max_wall_clock_seconds: float = DEFAULT_MAX_WALL_CLOCK_SECONDS,
     event_log_path: Optional[Union[str, Path]] = None,
+    confine_command_paths: bool = False,
 ) -> FixResult:
     """Propose and, if approved, apply a fix for one finding.
 
@@ -261,13 +262,18 @@ def fix_finding(
         max_steps: Hard ceiling on reasoning/tool-call steps.
         max_wall_clock_seconds: Hard ceiling on wall-clock run time.
         event_log_path: JSONL file to record this finding's fix to.
+        confine_command_paths: Passed through to
+            :func:`~agentmeshai.tools.register_default_tools` — see
+            ``task_mode.run_task``'s matching argument.
 
     Returns:
         This finding's outcome — never raises for a rejected or
         conflicting patch; those are ordinary results, not exceptions.
     """
     registry = ToolRegistry()
-    register_default_tools(registry, project_root)
+    register_default_tools(
+        registry, project_root, confine_command_paths=confine_command_paths
+    )
 
     config = AgentConfig(
         name=f"fix-{finding.id}",
@@ -342,6 +348,7 @@ def run_fix(
     max_steps: int = DEFAULT_MAX_STEPS,
     max_wall_clock_seconds: float = DEFAULT_MAX_WALL_CLOCK_SECONDS,
     event_log_path: Optional[Union[str, Path]] = None,
+    confine_command_paths: bool = False,
 ) -> FixSummary:
     """Fix each finding in turn, one independent agent run at a time.
 
@@ -359,6 +366,8 @@ def run_fix(
         event_log_path: JSONL file every finding's run is recorded to
             (each finding's run_id is `fix-<finding id>`, so replaying
             one out of a shared file is unambiguous).
+        confine_command_paths: See `fix_finding`, shared across every
+            finding.
 
     Returns:
         Every finding's outcome, in the order given.
@@ -376,6 +385,7 @@ def run_fix(
             max_steps=max_steps,
             max_wall_clock_seconds=max_wall_clock_seconds,
             event_log_path=event_log_path,
+            confine_command_paths=confine_command_paths,
         )
         for finding in findings
     ]

@@ -493,6 +493,29 @@ def test_cli_chat_repl_runs_turns_and_prints_summary_on_exit(tmp_path, monkeypat
     assert "Turns: 2" in out
 
 
+def test_cli_confine_command_paths_flag_reaches_chat_session(
+    tmp_path, monkeypatch
+) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient([])
+    captured = {}
+
+    def fake_chat_session(project_root, **kwargs):
+        captured.update(kwargs)
+        return ChatSession(project_root, client=client, **{k: v for k, v in kwargs.items() if k != "client"})
+
+    monkeypatch.setattr("agentmeshai.cli.ChatSession", fake_chat_session)
+
+    def raise_eof(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", raise_eof)
+
+    main(["chat", "--project-root", str(project), "--confine-command-paths"])
+
+    assert captured["confine_command_paths"] is True
+
+
 def test_cli_chat_repl_stops_prompting_once_session_budget_is_exceeded(
     tmp_path, monkeypatch, capsys
 ) -> None:
