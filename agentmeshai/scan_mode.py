@@ -33,6 +33,7 @@ from .orchestrator import Orchestrator, TaskNode
 from .registry import ToolRegistry
 from .router import ModelRouter
 from .tools.filesystem import FileEditingTools
+from .tools.search import register_search_tools
 
 __all__ = [
     "DEFAULT_MAX_COST_USD",
@@ -76,12 +77,16 @@ _SCAN_SYSTEM_PROMPT = (
     "review, via read_file. Look for real bugs, security issues (e.g. "
     "hardcoded secrets or credentials, injection risks), and code "
     "smells (e.g. unused imports, bare except clauses, dead code). Read "
-    "the file with read_file, then respond with ONLY a JSON array (no "
-    "other text, no markdown code fence) of findings, each shaped "
-    'exactly as: {"file": "<path as given>", "line_range": [start, '
-    'end], "severity": "critical|high|medium|low", "description": '
-    '"...", "suggested_fix": "..."}. Return [] if you find nothing '
-    "worth flagging. Do not invent issues that aren't really there."
+    "the file with read_file; glob_files/search_text are also available "
+    "if you need to check something elsewhere first (e.g. whether a "
+    "secret appears in other files too, or how a function is used "
+    "elsewhere) before deciding on a finding. Then respond with ONLY a "
+    "JSON array (no other text, no markdown code fence) of findings, "
+    'each shaped exactly as: {"file": "<path as given>", "line_range": '
+    '[start, end], "severity": "critical|high|medium|low", '
+    '"description": "...", "suggested_fix": "..."}. Return [] if you '
+    "find nothing worth flagging. Do not invent issues that aren't "
+    "really there."
 )
 
 _AGGREGATE_SYSTEM_PROMPT = (
@@ -211,7 +216,10 @@ def discover_files(
 
 
 def _read_only_registry(project_root: Union[str, Path]) -> ToolRegistry:
-    """A registry holding nothing but read_file — scan nodes cannot modify anything."""
+    """A registry holding only read-only tools — scan nodes cannot modify
+    anything. glob_files/search_text are safe to include here for exactly
+    that reason: neither can mutate the filesystem any more than read_file
+    can."""
     registry = ToolRegistry()
     tools = FileEditingTools(project_root)
     registry.register(
@@ -237,6 +245,7 @@ def _read_only_registry(project_root: Union[str, Path]) -> ToolRegistry:
         ),
         tools.read_file,
     )
+    register_search_tools(registry, project_root)
     return registry
 
 

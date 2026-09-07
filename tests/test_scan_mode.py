@@ -235,9 +235,11 @@ def test_scan_mode_never_offers_write_or_patch_tools_to_scan_nodes(tmp_path) -> 
 
     calls = client.messages.calls
     assert len(calls) == 4
-    # scan_0's two turns both offer exactly read_file.
-    assert [tool["name"] for tool in calls[0]["tools"]] == ["read_file"]
-    assert [tool["name"] for tool in calls[1]["tools"]] == ["read_file"]
+    # scan_0's two turns both offer exactly the read-only tools -- never
+    # write_file/apply_patch/run_command.
+    expected_tools = ["read_file", "glob_files", "search_text"]
+    assert [tool["name"] for tool in calls[0]["tools"]] == expected_tools
+    assert [tool["name"] for tool in calls[1]["tools"]] == expected_tools
     # aggregate and report are offered no tools at all.
     assert "tools" not in calls[2]
     assert "tools" not in calls[3]

@@ -1,4 +1,4 @@
-"""File-editing and shell tools for the coding-agent build (Step 1).
+"""File-editing, search, and shell tools for the coding-agent build.
 
 These are ordinary tools registered through the same
 :class:`~agentmeshai.registry.ToolRegistry` as any other tool — nothing
@@ -20,6 +20,7 @@ from .filesystem import (
     PatchConflictError,
     register_file_editing_tools,
 )
+from .search import SearchTools, register_search_tools
 from .shell import (
     CommandRunner,
     CommandTimeoutError,
@@ -34,9 +35,11 @@ __all__ = [
     "PathEscapesSandboxError",
     "PathTraversalError",
     "PatchConflictError",
+    "SearchTools",
     "register_command_tool",
     "register_default_tools",
     "register_file_editing_tools",
+    "register_search_tools",
 ]
 
 
@@ -46,9 +49,11 @@ def register_default_tools(
     *,
     default_timeout: float = 30.0,
     confine_command_paths: bool = False,
+    search_max_results: int = 200,
     replace: bool = False,
-) -> tuple[FileEditingTools, CommandRunner]:
-    """Register read_file, write_file, apply_patch, and run_command.
+) -> tuple[FileEditingTools, CommandRunner, SearchTools]:
+    """Register read_file, write_file, apply_patch, run_command, glob_files,
+    and search_text.
 
     Args:
         registry: Registry to register into.
@@ -63,13 +68,15 @@ def register_default_tools(
             this is the same guarantee for ``run_command``'s free-form
             arguments, opt-in because it is a heuristic over shell-word-
             split tokens rather than a single well-typed path parameter.
+        search_max_results: Passed through to ``glob_files``/
+            ``search_text`` as :class:`SearchTools`'s ``max_results``.
         replace: Passed through to each ``registry.register`` call.
 
     Returns:
-        The ``(FileEditingTools, CommandRunner)`` instances backing the
-        registered tools, so a caller (a test, or an agent factory that
-        wants to share state across a run) can invoke them directly
-        without going through the registry.
+        The ``(FileEditingTools, CommandRunner, SearchTools)`` instances
+        backing the registered tools, so a caller (a test, or an agent
+        factory that wants to share state across a run) can invoke them
+        directly without going through the registry.
     """
     files = register_file_editing_tools(registry, project_root, replace=replace)
     shell = register_command_tool(
@@ -79,4 +86,7 @@ def register_default_tools(
         confine_paths=confine_command_paths,
         replace=replace,
     )
-    return files, shell
+    search = register_search_tools(
+        registry, project_root, max_results=search_max_results, replace=replace
+    )
+    return files, shell, search

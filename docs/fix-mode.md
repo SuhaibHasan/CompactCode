@@ -13,7 +13,7 @@ exactly as designed.
 
 1. Read the finding from `findings.json` ([`scan-mode.md`](scan-mode.md)'s
    output).
-2. Run an `Agent` with `read_file`/`write_file`/`apply_patch`/`run_command`,
+2. Run an `Agent` with `read_file`/`write_file`/`apply_patch`/`glob_files`/`search_text`/`run_command`,
    `apply_patch` gated behind approval, goal built from the finding's own
    description and suggested fix.
 3. The run pauses the moment the model proposes a patch

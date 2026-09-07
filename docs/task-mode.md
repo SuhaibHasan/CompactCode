@@ -40,7 +40,7 @@ printed as if the task succeeded.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--project-root` | `.` | Sandbox root for `read_file`/`write_file`/`apply_patch`/`run_command`. |
+| `--project-root` | `.` | Sandbox root for `read_file`/`write_file`/`apply_patch`/`glob_files`/`search_text`/`run_command`. |
 | `--model` | `claude-sonnet-5` | Direct model choice with no router; forces this model over the router's own default with one. |
 | `--max-cost` | `2.0` (USD) | Hard budget ceiling — the "sane default per-task budget," override per invocation. |
 | `--max-steps` | `30` | Hard ceiling on reasoning/tool-call steps. |

@@ -6,8 +6,8 @@ guardrails, and approval gate are inherited as-is; this repository adds the
 tools and CLI surface that turn that framework into an agent you can point
 at a real codebase.
 
-**Status: early.** File-editing tools (`read_file`, `write_file`,
-`apply_patch`, `run_command`), a context optimizer that compresses
+**Status: early.** File-editing and search tools (`read_file`, `write_file`,
+`apply_patch`, `glob_files`, `search_text`, `run_command`), a context optimizer that compresses
 oversized tool output before it reaches the model, a model router that
 chooses which provider handles each call, and four CLI commands built
 on all three — `compy do "<task>"` (single-agent), `compy scan [path]`
@@ -64,11 +64,13 @@ given run configures a `ContextOptimizer`.
   passing each node's answer into its dependents' goals, recording into one
   shared log that the whole multi-agent run can be replayed and resumed from.
   → [`docs/orchestrator.md`](docs/orchestrator.md)
-- **File-editing and shell tools** — `read_file`, `write_file`,
+- **File-editing, search, and shell tools** — `read_file`, `write_file`,
   `apply_patch` (hash-checked conflict detection against a unified diff),
-  and `run_command` (sandboxed to the project root, timeout-enforced,
-  output-truncated), registered through the same `ToolRegistry` as any
-  other tool.
+  `glob_files`/`search_text` (fast, read-only file/content search,
+  auto-excluding `.git`/`node_modules`/`.venv`/build directories — no more
+  shelling out to `find`/`grep` through `run_command`), and `run_command`
+  (sandboxed to the project root, timeout-enforced, output-truncated),
+  registered through the same `ToolRegistry` as any other tool.
   → [`docs/tools.md`](docs/tools.md)
 - **Context optimizer** — compresses oversized tool-result text (pytest
   output, stack traces) before it reaches the model, toggleable per run,
@@ -96,8 +98,9 @@ given run configures a `ContextOptimizer`.
   scan/aggregate/report task graph over `Orchestrator` (not the
   single-agent loop — reviewing N independent files is genuinely
   parallel work), scan nodes that are read-only *by construction*
-  (only `read_file` is ever registered for them, not just prompted not
-  to touch anything else), Python-assigned finding ids so
+  (only `read_file`/`glob_files`/`search_text` are ever registered for
+  them — never `write_file`/`apply_patch`/`run_command`, not just
+  prompted not to touch anything else), Python-assigned finding ids so
   `findings.json` is always internally consistent, and compression
   stats reported first and prominently — this is the highest-token-
   volume mode in the repo.

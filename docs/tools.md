@@ -1,10 +1,11 @@
 # Tools — `agentmeshai.tools`
 
 The first capability built *on* the framework rather than part of it:
-`read_file`, `write_file`, `apply_patch`, and `run_command`, registered
-through the ordinary [`ToolRegistry`](registry.md) — nothing about the
-[agent loop](agent.md), executor, cache, or [approval gate](guardrails.md)
-needed to change to add them.
+`read_file`, `write_file`, `apply_patch`, `glob_files`, `search_text`, and
+`run_command`, registered through the ordinary
+[`ToolRegistry`](registry.md) — nothing about the [agent loop](agent.md),
+executor, cache, or [approval gate](guardrails.md) needed to change to add
+them.
 
 ## Registering them
 
@@ -13,13 +14,13 @@ from agentmeshai.registry import ToolRegistry
 from agentmeshai.tools import register_default_tools
 
 registry = ToolRegistry()
-files, shell = register_default_tools(registry, project_root="/path/to/project")
+files, shell, search = register_default_tools(registry, project_root="/path/to/project")
 ```
 
-`register_default_tools` registers all four tools and returns the two
-objects backing them (`FileEditingTools`, `CommandRunner`), in case a
-caller wants to invoke a tool directly — or inspect its state — without
-going through the registry.
+`register_default_tools` registers all six tools and returns the three
+objects backing them (`FileEditingTools`, `CommandRunner`, `SearchTools`),
+in case a caller wants to invoke a tool directly — or inspect its state —
+without going through the registry.
 
 To gate a mutating tool behind human approval, list it in
 [`AgentConfig.requires_approval_for`](agent.md) exactly as any other tool:
@@ -61,6 +62,39 @@ fails:
 
 A successful patch updates the baseline to the patched content, so a
 second patch can follow without re-reading the file first.
+
+## `glob_files(pattern, path=".")` / `search_text(pattern, path=".", file_pattern=None, case_sensitive=True)`
+
+Fast, read-only codebase search, sandboxed to the project root exactly
+like the file-editing tools (`PathTraversalError` on escape,
+`FileNotFoundError` if `path` doesn't exist). Both exist so an agent (and
+scan mode — see below) doesn't have to shell out to `find`/`grep` through
+`run_command` for the two most common exploration operations: finding a
+file by name, and finding a piece of text across files.
+
+`glob_files` finds files whose path (relative to `path`) matches a
+shell-style wildcard (`fnmatch`, not a real shell glob) — `pattern` is
+matched with `*` allowed to cross directory separators, so `"*.py"` and
+`"**/*.py"` behave identically here; `"src/*.ts"` matches only directly
+under `src/`. `search_text` searches file contents for a regular
+expression, applied per line via `re.search`, optionally restricted to
+files matching `file_pattern` (same matching rule).
+
+Both automatically prune common build/VCS directories while walking —
+`.git`, `__pycache__`, `.venv`/`venv`/`env`, `node_modules`,
+`.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.eggs`, `dist`,
+`build` — so a real project's dependency directories never slow down or
+pollute a search. Results are capped (`max_results`, default 200) and
+report `truncated: true` rather than silently dropping matches past the
+cap, the same convention `run_command`'s output truncation uses.
+`search_text` also reports (never silently skips) `files_skipped_binary`
+(couldn't decode as UTF-8) and `files_skipped_large` (over
+`max_file_size_bytes`, default 2MB) so a caller can tell "nothing matched"
+apart from "some files were never actually searched."
+
+Scan mode's otherwise read_file-only registry (see [`scan-mode.md`](scan-mode.md))
+registers both of these too — they're read-only by construction, so they
+fit its "cannot modify anything" invariant exactly.
 
 ## `run_command(cmd, timeout=None)`
 
@@ -108,3 +142,13 @@ it can't be as precise or as safe a default.
   unified-diff applier here has no fuzzy/offset matching, so a patch whose
   line numbers or context drift even slightly from an exact match fails
   rather than being coerced into applying.
+- **`glob_files`/`search_text` use `fnmatch`, not a real shell glob.**
+  `fnmatch`'s `*` matches across directory separators, so there is no
+  behavioral difference between `"*.py"` and `"**/*.py"` here — a
+  simplification worth knowing if you're used to a shell or `pathlib.glob`
+  treating those differently. `search_text`'s `pattern` is also a Python
+  regular expression, not a `grep`-flavor one — mostly the same, but not
+  identical (e.g. `grep -P`'s Perl extensions have no equivalent here).
+  Also, `glob_files`/`search_text`'s result cap and `search_text`'s
+  file-size cap are checked independently of `run_command`'s and
+  `read_file`'s own caps — the three tools don't share one central limit.

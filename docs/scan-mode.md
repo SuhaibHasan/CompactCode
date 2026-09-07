@@ -17,11 +17,15 @@ scan_2 (file C) ─┘
 ```
 
 - One **scan** node per discovered file, independent — they run
-  concurrently. Each is given exactly one tool, `read_file`, sandboxed to
-  the scanned directory; `write_file`/`apply_patch`/`run_command` are
-  never even registered for these nodes, so the model cannot modify
-  anything even if it tried. Each responds with a JSON array of findings
-  for its one file.
+  concurrently. Each is given only read-only tools — `read_file`,
+  `glob_files`, `search_text` — sandboxed to the scanned directory;
+  `write_file`/`apply_patch`/`run_command` are never even registered for
+  these nodes, so the model cannot modify anything even if it tried.
+  `glob_files`/`search_text` are there so a node can check something
+  elsewhere (e.g. whether a secret shows up in other files, or how a
+  function is used) before deciding on a finding, without that ability
+  ever crossing into a tool that could mutate anything. Each responds
+  with a JSON array of findings for its one file.
 - One **aggregate** node, depending on every scan node, interpolating
   each one's raw JSON output (`{scan_0.output}`, `{scan_1.output}`, ...)
   and merging/deduplicating them into one JSON array. It is given no

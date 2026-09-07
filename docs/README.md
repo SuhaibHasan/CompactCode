@@ -18,7 +18,7 @@ For end-to-end runnable programs, see [`../examples/`](../examples/).
 | [`guardrails.md`](guardrails.md) | `agentmeshai.guardrails` | Budget ceilings, tool allowlists, human approval gates, the queue that tracks paused calls |
 | [`agent.md`](agent.md) | `agentmeshai.agent` | The single-agent loop: what happens on every iteration, pausing for approval, resuming, replaying a recorded run |
 | [`orchestrator.md`](orchestrator.md) | `agentmeshai.orchestrator` | Multi-agent DAGs: dependency graphs, concurrent waves, a global budget on top of per-agent ones, orchestration-level replay and resume |
-| [`tools.md`](tools.md) | `agentmeshai.tools` | `read_file`, `write_file`, `apply_patch` (hash-checked conflict detection), `run_command` (sandboxed, timeout-enforced, output-truncated) |
+| [`tools.md`](tools.md) | `agentmeshai.tools` | `read_file`, `write_file`, `apply_patch` (hash-checked conflict detection), `glob_files`/`search_text` (fast, read-only codebase search, auto-excluding build/VCS directories), `run_command` (sandboxed, timeout-enforced, output-truncated) |
 | [`context-optimizer.md`](context-optimizer.md) | `agentmeshai.context_compression` | Compresses oversized tool results before they reach the model, toggleable per run, replay-safe (including the LLM-fallback path), one JSONL metrics line per tool call |
 | [`router.md`](router.md) | `agentmeshai.router` | Config-driven provider/model selection per call, manual override, a hard refusal (never a silent fallback) for non-US-hosted providers without opt-in, thin uniform provider adapters (Anthropic, OpenAI-compatible), one JSONL metrics line per call |
 | [`task-mode.md`](task-mode.md) | `agentmeshai.task_mode`, `agentmeshai.cli` | The `compy do "<task>"` CLI command: a sane default budget, Step 1's tools wired to Step 2's optimizer and Step 3's router, and a summary of files changed, commands run, tokens, and cost |
@@ -80,6 +80,7 @@ agentmeshai/
   cli.py                # argparse entry point installed as the `compy` console script
   tools/
     filesystem.py     # FileEditingTools — read_file, write_file, apply_patch
+    search.py          # SearchTools — glob_files, search_text
     shell.py           # CommandRunner — run_command
 
 context_optimizer/    # vendored from CompactAI — classification, compression, cache-control placement
