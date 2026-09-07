@@ -236,11 +236,12 @@ def _add_do_subcommand(subparsers: "argparse._SubParsersAction") -> None:
     parser.add_argument(
         "--yes",
         action="store_true",
-        help="Auto-approve every gated call this run makes, from an "
-        "untrusted MCP server (see --mcp-config) -- the only thing task "
-        "mode ever gates, since it runs unattended. Off by default: with "
-        "no human to ask, a gated call is denied and the model is told "
-        "why, rather than left unresolved.",
+        help="Auto-approve every gated call this run makes -- an "
+        "untrusted MCP server's tool (see --mcp-config), or git_push/"
+        "open_pull_request if this project is a git repository. The "
+        "only things task mode ever gates, since it runs unattended. "
+        "Off by default: with no human to ask, a gated call is denied "
+        "and the model is told why, rather than left unresolved.",
     )
     _add_command_confinement_arg(parser)
     _add_router_and_optimizer_args(parser)
@@ -305,7 +306,7 @@ def _run_do(args: argparse.Namespace) -> int:
             event_log_path=args.event_log,
             confine_command_paths=args.confine_command_paths,
             mcp_toolset=mcp_toolset,
-            mcp_auto_approve=args.yes,
+            auto_approve_gated_calls=args.yes,
             **budget_kwargs,
         )
         print(format_summary(summary))

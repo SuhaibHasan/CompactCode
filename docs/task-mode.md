@@ -40,14 +40,14 @@ printed as if the task succeeded.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--project-root` | `.` | Sandbox root for `read_file`/`write_file`/`apply_patch`/`glob_files`/`search_text`/`run_command`/`read_image` (`web_fetch` is also available, but isn't sandboxed to this — see [`tools.md`](tools.md#web_fetchurl)). |
+| `--project-root` | `.` | Sandbox root for `read_file`/`write_file`/`apply_patch`/`glob_files`/`search_text`/`run_command`/`read_image` (`web_fetch` is also available, but isn't sandboxed to this — see [`tools.md`](tools.md#web_fetchurl)). If this is a git repository, the [git tools](tools.md#git-tools) are also registered automatically — no flag needed. |
 | `--model` | `claude-sonnet-5` | Direct model choice with no router; forces this model over the router's own default with one. |
 | `--max-cost` | `2.0` (USD) | Hard budget ceiling — the "sane default per-task budget," override per invocation. |
 | `--max-steps` | `30` | Hard ceiling on reasoning/tool-call steps. |
 | `--max-wall-clock` | `600` (seconds) | Hard ceiling on wall-clock run time. |
 | `--confine-command-paths` | off | Refuse a `run_command` call whose arguments (including the command name) resolve outside `--project-root`. Heuristic, not real filesystem mediation — see [`tools.md`](tools.md#run_commandcmd-timeoutnone). |
 | `--mcp-config PATH` | off | Connects one or more MCP servers' tools in. See [MCP tools](#mcp-tools) below and [`mcp.md`](mcp.md). |
-| `--yes` | off | Auto-approve every gated call this run makes (from an untrusted MCP server — the only thing task mode ever gates). Off by default: with no human to ask, a gated call is denied and the model is told why, rather than left unresolved. |
+| `--yes` | off | Auto-approve every gated call this run makes — from an untrusted MCP server, or `git_push`/`open_pull_request` if this project is a git repository (the only things task mode ever gates). Off by default: with no human to ask, a gated call is denied and the model is told why, rather than left unresolved. |
 | `--router-settings PATH` | off | Enables `ModelRouter` from a settings file (see [`router.md`](router.md)). |
 | `--optimize` / `--no-optimize` | on | Toggles `ContextOptimizer`. On by default *for this CLI specifically* — a product-level default, not a change to the framework's own neutrality (`Agent(context_optimizer=...)` still defaults to `None`/off). |
 | `--event-log PATH` | off | Records the run for later replay. |
@@ -62,6 +62,20 @@ call is resolved by policy instead: `--yes` approves every one; without
 it (the default), every one is denied and the model is told why, exactly
 like a human's "no" would be, rather than the run being left stuck at
 `WAITING_APPROVAL` with nobody to answer it.
+
+## Git tools
+
+If `--project-root` is a git repository, the [git tools](tools.md#git-tools)
+(`git_status`/`git_diff`/`git_log`/`git_add`/`git_commit`/`git_branch`/
+`git_push`, and `open_pull_request` if `gh` is installed and the remote
+is a GitHub one) are registered automatically — no flag turns this on
+or off. The system prompt tells the model these exist and to check
+`git_status` first if it's unsure of the current state, then commit its
+change with a clear message once verified rather than leaving it
+uncommitted. `git_push`/`open_pull_request` are gated exactly like an
+untrusted MCP tool call — resolved by `--yes`, same as [MCP
+tools](#mcp-tools) above, since `run_task`'s resolution loop treats
+every gated call the same regardless of source.
 
 ## Budget behavior
 

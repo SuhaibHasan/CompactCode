@@ -6,8 +6,8 @@ of the optional `mcp` package; this whole module is skipped if it isn't
 installed.
 
 Task mode has no interactive human, so there is no approve_fn here --
-just `mcp_auto_approve`, a blanket per-run policy, exercised against the
-real fixture MCP server.
+just `auto_approve_gated_calls`, a blanket per-run policy, exercised
+against the real fixture MCP server.
 """
 
 from __future__ import annotations
@@ -76,9 +76,9 @@ def test_run_task_calls_a_trusted_mcp_tool_without_pausing(tmp_path) -> None:
 
 
 def test_run_task_denies_an_untrusted_mcp_tool_by_default(tmp_path) -> None:
-    """No human is present in task mode, so with mcp_auto_approve left
-    False (the default), a gated call is denied automatically rather than
-    left hanging at WAITING_APPROVAL forever."""
+    """No human is present in task mode, so with auto_approve_gated_calls
+    left False (the default), a gated call is denied automatically rather
+    than left hanging at WAITING_APPROVAL forever."""
     project = sample_repo(tmp_path)
     toolset = MCPToolset(MCPSettings(servers={"echo": echo_server_settings(trusted=False)}))
     try:
@@ -127,7 +127,7 @@ def test_run_task_mcp_auto_approve_resolves_the_pause(tmp_path) -> None:
             project,
             client=client,
             mcp_toolset=toolset,
-            mcp_auto_approve=True,
+            auto_approve_gated_calls=True,
         )
 
         assert summary.status == "COMPLETE"
@@ -161,7 +161,7 @@ def test_run_task_resolves_multiple_pauses_in_one_run(tmp_path) -> None:
             project,
             client=client,
             mcp_toolset=toolset,
-            mcp_auto_approve=True,
+            auto_approve_gated_calls=True,
         )
 
         assert summary.status == "COMPLETE"
@@ -213,7 +213,7 @@ def test_cli_do_mcp_config_and_yes_flags_reach_run_task(tmp_path, monkeypatch) -
 
     assert exit_code == 0
     assert captured["mcp_toolset"] is not None
-    assert captured["mcp_auto_approve"] is True
+    assert captured["auto_approve_gated_calls"] is True
     captured["mcp_toolset"].close()
 
 
@@ -239,4 +239,4 @@ def test_cli_do_without_mcp_config_passes_none(tmp_path, monkeypatch) -> None:
     main(["do", "task", "--project-root", str(project)])
 
     assert captured["mcp_toolset"] is None
-    assert captured["mcp_auto_approve"] is False
+    assert captured["auto_approve_gated_calls"] is False

@@ -285,7 +285,7 @@ exact guard rather than inventing session-specific wording.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--project-root` | `.` | Sandbox root for the file-editing/shell tools. |
+| `--project-root` | `.` | Sandbox root for the file-editing/shell tools. If this is a git repository, the [git tools](tools.md#git-tools) are also registered automatically — no flag needed. |
 | `--auto-approve` | off | Skip the `apply_patch` prompt for the whole session. |
 | `--stream`/`--no-stream` | on | Print each turn's answer as it arrives instead of all at once. No effect with `--router-settings` — see [Streaming](#streaming). |
 | `--max-cost` | `2.0` | USD budget ceiling per turn. |
@@ -314,6 +314,21 @@ and `compy fix` — the `/scan-fix` slash command above reuses `compy
 fix`'s own engine, an already-connected toolset included), and the
 sync/async bridge that makes it work in a framework that's otherwise
 synchronous end to end.
+
+## Git tools
+
+If `--project-root` is a git repository, the [git tools](tools.md#git-tools)
+(`git_status`/`git_diff`/`git_log`/`git_add`/`git_commit`/`git_branch`/
+`git_push`, and `open_pull_request` if `gh` is installed and the remote
+is a GitHub one) are registered onto the same `ToolRegistry` too — no
+flag needed, unlike MCP's explicit opt-in. The system prompt tells the
+model to check `git_status` if it needs to know the current branch or
+whether there are uncommitted changes, and to stage/commit explicitly
+(specific files via `git_add`, never everything) rather than assuming
+what should be included. `git_push`/`open_pull_request` are gated
+through the same `PendingChatApproval`/`approve_fn` mechanism as an
+untrusted MCP tool call — independent of `--auto-approve`, which only
+ever concerns `apply_patch`.
 
 ## Known limitations
 

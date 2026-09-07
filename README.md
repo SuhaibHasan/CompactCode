@@ -6,9 +6,11 @@ guardrails, and approval gate are inherited as-is; this repository adds the
 tools and CLI surface that turn that framework into an agent you can point
 at a real codebase.
 
-**Status: early.** File-editing, search, web, and image tools (`read_file`,
-`write_file`, `apply_patch`, `glob_files`, `search_text`, `run_command`,
-`web_fetch`, `read_image`), a context optimizer that compresses
+**Status: early.** File-editing, search, web, image, and git tools
+(`read_file`, `write_file`, `apply_patch`, `glob_files`, `search_text`,
+`run_command`, `web_fetch`, `read_image`, `git_status`/`git_diff`/
+`git_log`/`git_add`/`git_commit`/`git_branch`/`git_push`/
+`open_pull_request`), a context optimizer that compresses
 oversized tool output before it reaches the model, a model router that
 chooses which provider handles each call, and four CLI commands built
 on all three — `compy do "<task>"` (single-agent), `compy scan [path]`
@@ -74,7 +76,7 @@ given run configures a `ContextOptimizer`.
   passing each node's answer into its dependents' goals, recording into one
   shared log that the whole multi-agent run can be replayed and resumed from.
   → [`docs/orchestrator.md`](docs/orchestrator.md)
-- **File-editing, search, shell, web, and image tools** — `read_file`,
+- **File-editing, search, shell, web, image, and git tools** — `read_file`,
   `write_file`, `apply_patch` (hash-checked conflict detection against a
   unified diff), `glob_files`/`search_text` (fast, read-only file/content
   search, auto-excluding `.git`/`node_modules`/`.venv`/build directories —
@@ -82,10 +84,14 @@ given run configures a `ContextOptimizer`.
   `run_command` (sandboxed to the project root, timeout-enforced,
   output-truncated), `web_fetch` (read-only, http/https only, a basic
   SSRF guard rejecting a host that doesn't resolve to a public address —
-  checked again on every redirect hop), and `read_image` (the one tool
+  checked again on every redirect hop), `read_image` (the one tool
   result in this repository that isn't text — a real `image` content
-  block the model looks at, not stringified base64), registered through
-  the same `ToolRegistry` as any other tool.
+  block the model looks at, not stringified base64), and — auto-detected,
+  no flag needed, whenever the project is a git repository —
+  `git_status`/`git_diff`/`git_log`/`git_add`/`git_commit`/`git_branch`/
+  `git_push` (no `--force`, structurally) and `open_pull_request` (when
+  `gh` is installed and the remote is a GitHub one), all registered
+  through the same `ToolRegistry` as any other tool.
   → [`docs/tools.md`](docs/tools.md)
 - **Context optimizer** — compresses oversized tool-result text (pytest
   output, stack traces) before it reaches the model, toggleable per run,
@@ -410,6 +416,17 @@ Known and deliberate, so you can judge whether this fits:
   yet. See [`docs/mcp.md`](docs/mcp.md) for the rest (namespacing, the
   trust model, non-text content becoming a placeholder string, one call
   at a time per server connection).
+- **Git tools are auto-detected, not opt-in like MCP** — registered
+  whenever `--project-root` is actually a git repository, with no flag
+  to turn them on or off; `open_pull_request` further requires the `gh`
+  CLI and a GitHub-style `origin` remote. There's no `--force` push and
+  no merge/rebase/stash tooling — the everyday stage/commit/branch/push/
+  PR loop only, not conflict resolution or history rewriting; a merge
+  conflict still has to go through `run_command`. `open_pull_request`
+  doesn't review, merge, or watch the PR it opens — just `gh pr create`
+  and the URL back. See [`docs/tools.md`](docs/tools.md#git-tools) for
+  the rest (the exact tool list, what's gated, how the branch/no-commits
+  parsing works).
 
 ## Installing
 

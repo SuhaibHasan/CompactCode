@@ -54,9 +54,13 @@ SYSTEM_PROMPT = (
     "search_text, web_fetch (read-only, for checking documentation or "
     "an advisory if that would help), and read_image (read-only, to see "
     "a screenshot or diagram directly if one is relevant), sandboxed to "
-    "the project directory (web_fetch excepted, by nature). Read the "
-    "file first (glob_files/search_text if you need to check something "
-    "elsewhere before deciding on the fix). Propose exactly one "
+    "the project directory (web_fetch excepted, by nature). If this "
+    "project is a git repository, you also have git_status/git_diff/"
+    "git_log (read-only), git_add/git_commit, git_branch, and git_push "
+    "— committing the fix is optional here, not expected of every "
+    "finding. Read the file first (glob_files/search_text if you need "
+    "to check something elsewhere before deciding on the fix). Propose "
+    "exactly one "
     "apply_patch call for the smallest correct fix — briefly explain "
     "your reasoning as text in the same turn as that call, since a "
     "human will review both before deciding whether to approve it. "
@@ -328,7 +332,7 @@ def fix_finding(
         conflicting patch; those are ordinary results, not exceptions.
     """
     registry = ToolRegistry()
-    register_default_tools(
+    _, _, _, _, _, git = register_default_tools(
         registry, project_root, confine_command_paths=confine_command_paths
     )
     if mcp_toolset is not None:
@@ -344,6 +348,7 @@ def fix_finding(
         requires_approval_for=(
             ["apply_patch"]
             + (mcp_toolset.gated_tool_names if mcp_toolset is not None else [])
+            + (git.gated_tool_names if git is not None else [])
         ),
         model_override=model if router is not None else None,
     )

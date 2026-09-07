@@ -62,7 +62,10 @@ Fixed: 1, Skipped: 0, Failed: 0
 `--yes` auto-approves every `apply_patch` call without prompting — an
 escape hatch for scripting, off by default since it defeats the point of
 the approval gate; use it deliberately, not as a habit. It does not also
-approve an untrusted MCP server's tools — see [MCP tools](#mcp-tools).
+approve an untrusted MCP server's tools (see [MCP tools](#mcp-tools)) or
+`git_push`/`open_pull_request` (see [Git tools](#git-tools)) — those
+still prompt through the ordinary `approve_fn` path, subject to the same
+one-approval-per-finding limit as `apply_patch` itself.
 
 ## Outcomes
 
@@ -90,7 +93,7 @@ run's own events — never just the model's self-report:
 | `--all` | off | Fix every matching finding instead of just one. |
 | `--file PATH` | — | With `--all`, restrict to one file's findings. |
 | `--findings-json PATH` | `findings.json` | Where to read findings from. |
-| `--project-root` | `.` | Sandbox root for the file-editing/shell tools. |
+| `--project-root` | `.` | Sandbox root for the file-editing/shell tools. If this is a git repository, the [git tools](tools.md#git-tools) are also registered automatically — no flag needed. |
 | `--yes` | off | Auto-approve every `apply_patch` call — see above. |
 | `--max-cost`, `--max-steps`, `--max-wall-clock` | `1.0` / `10` / `180` | Per-finding budget ceilings (not a total across all findings). |
 | `--mcp-config PATH` | off | Connects one or more MCP servers' tools in, shared across every finding. See [MCP tools](#mcp-tools) below and [`mcp.md`](mcp.md). |
@@ -106,6 +109,19 @@ than reconnecting a server per finding. Every tool from a server not
 marked `trusted` is gated, same as `apply_patch`, and subject to the same
 one-approval-per-finding limit (see [The flow, per finding](#the-flow-per-finding)
 above). See [`mcp.md`](mcp.md) for the full picture.
+
+## Git tools
+
+If `--project-root` is a git repository, the [git tools](tools.md#git-tools)
+are registered on every finding's own registry too. Fix mode's system
+prompt is deliberately less prescriptive about them than task mode's:
+committing a fix is optional here, not expected of every finding — fix
+mode's scope is one finding at a time, and the one-approval-per-finding
+limit means a model that both calls `git_push` *and* proposes a patch in
+the same finding only gets the first one resolved (see
+[Outcomes](#outcomes) above). `git_push`/`open_pull_request` are gated
+exactly like an untrusted MCP tool call; `--yes` does not auto-approve
+them (see [above](#usage)).
 
 ## The `/scan-fix` chat command
 

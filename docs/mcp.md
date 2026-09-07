@@ -65,7 +65,7 @@ toolset = MCPToolset(settings)
 toolset.connect()  # spawns every configured server now, fails loud if one can't start
 
 session = ChatSession("./myproject", mcp_toolset=toolset)
-# or: run_task(..., mcp_toolset=toolset, mcp_auto_approve=...)
+# or: run_task(..., mcp_toolset=toolset, auto_approve_gated_calls=...)
 # or: run_fix(..., mcp_toolset=toolset, approve_fn=...) / fix_finding(..., mcp_toolset=toolset, ...)
 ...
 toolset.close()  # the caller owns this -- no mode closes it for you at the library level
@@ -130,10 +130,13 @@ different answer to "who's watching":
   it would have paused again instead of completing.
 - **`compy do`** — nobody is watching an unattended run. There's no
   `approve_fn` here at all; `run_task` resolves any pause itself using
-  `mcp_auto_approve` (`--yes`) as a blanket per-run policy — approve
-  every gated call, or (the default) deny every one, feeding the denial
-  back to the model exactly like a human's "no" would, rather than
-  leaving the run stuck at `WAITING_APPROVAL` forever.
+  `auto_approve_gated_calls` (`--yes`) as a blanket per-run policy —
+  approve every gated call, or (the default) deny every one, feeding the
+  denial back to the model exactly like a human's "no" would, rather than
+  leaving the run stuck at `WAITING_APPROVAL` forever. The same flag also
+  resolves `git_push`/`open_pull_request` pauses if this project is a git
+  repository — see [`tools.md`](tools.md#git-tools) — since both are just
+  gated tool calls from `run_task`'s point of view, MCP or not.
 
 ## Replay, unmodified
 
@@ -164,9 +167,10 @@ change anywhere else in the agent loop.
   its nodes are deliberately read-only *by construction*, and an
   arbitrary MCP tool would break that invariant outright.
 - **Task mode's resolution policy is blanket, not per-tool.**
-  `mcp_auto_approve`/`--yes` approves (or, off, denies) *every* gated
-  call an unattended run makes — there's no way to trust one server's
-  tools but not another's for a single `agent do` invocation short of
+  `auto_approve_gated_calls`/`--yes` approves (or, off, denies) *every*
+  gated call an unattended run makes — MCP or git alike — there's no way
+  to trust one server's tools but not another's (or trust `git_push` but
+  not an untrusted MCP tool) for a single `agent do` invocation short of
   marking the server itself `trusted` in the config (a standing decision,
   not a per-run one).
 - **A non-text, non-structured content block becomes a placeholder

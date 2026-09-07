@@ -46,10 +46,15 @@ SYSTEM_PROMPT = (
     "new file. web_fetch can read a URL (documentation, an API "
     "reference, an issue) if that would help, read-only. read_image can "
     "show you a screenshot, diagram, or UI mockup in the project "
-    "directly, if one is relevant. Run the project's tests or linters "
-    "with run_command to confirm your change is correct before "
-    "finishing. End with a summary of what you changed, why, and what "
-    "you ran to verify it."
+    "directly, if one is relevant. If this project is a git repository, "
+    "you also have git_status/git_diff/git_log (read-only), git_add/"
+    "git_commit, git_branch, and git_push — check git_status first if "
+    "you're unsure of the current state; commit your change with a "
+    "clear message once it's verified, on a new branch if the task "
+    "calls for one, rather than leaving it uncommitted. Run the "
+    "project's tests or linters with run_command to confirm your change "
+    "is correct before finishing. End with a summary of what you "
+    "changed, why, and what you ran to verify it."
 )
 
 
@@ -104,7 +109,7 @@ def run_task(
     run_id: Optional[str] = None,
     confine_command_paths: bool = False,
     mcp_toolset: Optional[MCPToolset] = None,
-    mcp_auto_approve: bool = False,
+    auto_approve_gated_calls: bool = False,
 ) -> TaskSummary:
     """Run one task-mode session: explore, edit, verify, summarize.
 
@@ -147,21 +152,28 @@ def run_task(
             `.connect()`-ed, and owned by the caller — a CLI, typically;
             not closed here), whose tools are registered onto this
             task's registry. Every tool from a server not marked
-            `trusted` is added to `requires_approval_for` — the *only*
-            thing task mode ever gates, since `apply_patch`/`write_file`
-            never are (task mode is meant to run unattended). Because
-            nothing is watching to resolve a pause interactively, this
-            run auto-resolves any it hits itself, using
-            `mcp_auto_approve` as a blanket policy — see that argument.
-        mcp_auto_approve: Whether to approve every gated call this run
-            makes (from an untrusted MCP server — see `mcp_toolset`).
-            Off by default: with no human to ask, a gated call is denied
-            (the model is told why and can continue or explain itself,
-            exactly like any other denial), never left unresolved. Set
-            true only once you've decided this specific run should trust
-            those calls; mark the server `trusted` in its settings
-            instead for a standing decision that applies to every run,
-            not just this one.
+            `trusted` is added to `requires_approval_for`, alongside
+            `git_push`/`open_pull_request` if this project is a git
+            repository (see :func:`~agentmeshai.tools.register_git_tools`)
+            — the only things task mode ever gates, since
+            `apply_patch`/`write_file` never are (task mode is meant to
+            run unattended). Because nothing is watching to resolve a
+            pause interactively, this run auto-resolves any it hits
+            itself, using `auto_approve_gated_calls` as a blanket policy
+            — see that argument.
+        auto_approve_gated_calls: Whether to approve every gated call
+            this run makes (an untrusted MCP server's tool — see
+            `mcp_toolset` — or `git_push`/`open_pull_request`, if this
+            project is a git repository). Off by default: with no human
+            to ask, a gated call is denied (the model is told why and
+            can continue or explain itself, exactly like any other
+            denial), never left unresolved. Set true only once you've
+            decided this specific run should trust those calls; mark an
+            MCP server `trusted` in its settings instead for a standing
+            decision that applies to every run, not just this one —
+            there is no equivalent standing-trust setting for
+            `git_push`/`open_pull_request`, so this flag is the only way
+            to let an unattended run push or open a PR.
 
     Returns:
         A summary of what happened, regardless of whether the task
@@ -169,7 +181,7 @@ def run_task(
         never raised or silently treated as success.
     """
     registry = ToolRegistry()
-    register_default_tools(
+    _, _, _, _, _, git = register_default_tools(
         registry, project_root, confine_command_paths=confine_command_paths
     )
     if mcp_toolset is not None:
@@ -183,7 +195,8 @@ def run_task(
         max_cost_usd=max_cost_usd,
         max_wall_clock_seconds=max_wall_clock_seconds,
         requires_approval_for=(
-            mcp_toolset.gated_tool_names if mcp_toolset is not None else []
+            (mcp_toolset.gated_tool_names if mcp_toolset is not None else [])
+            + (git.gated_tool_names if git is not None else [])
         ),
         model_override=model if (router is not None and model is not None) else None,
     )
@@ -203,13 +216,13 @@ def run_task(
         # right here, by policy, rather than left hanging indefinitely.
         state = agent.resume(
             state,
-            approved=mcp_auto_approve,
+            approved=auto_approve_gated_calls,
             resolver_note=(
-                "auto-approved: mcp_auto_approve=True for this task-mode run"
-                if mcp_auto_approve
+                "auto-approved: auto_approve_gated_calls=True for this task-mode run"
+                if auto_approve_gated_calls
                 else "denied: task mode has no interactive approval loop; "
-                "pass mcp_auto_approve=True (--yes) to approve, or mark "
-                "the server trusted to never gate it"
+                "pass auto_approve_gated_calls=True (--yes) to approve, or "
+                "mark the MCP server trusted to never gate it"
             ),
         )
     return _summarize(state)

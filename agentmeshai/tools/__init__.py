@@ -1,4 +1,4 @@
-"""File-editing, search, shell, web, and image tools for the coding-agent build.
+"""File-editing, search, shell, web, image, and git tools for the coding-agent build.
 
 These are ordinary tools registered through the same
 :class:`~agentmeshai.registry.ToolRegistry` as any other tool — nothing
@@ -11,7 +11,7 @@ through the existing approval gate with no further wiring.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 from ..registry import ToolRegistry
 from .filesystem import (
@@ -20,6 +20,7 @@ from .filesystem import (
     PatchConflictError,
     register_file_editing_tools,
 )
+from .git import GitTools, is_git_repo, register_git_tools
 from .image import (
     ImageTooLargeError,
     ImageTools,
@@ -39,6 +40,7 @@ __all__ = [
     "CommandRunner",
     "CommandTimeoutError",
     "FileEditingTools",
+    "GitTools",
     "ImageTooLargeError",
     "ImageTools",
     "PathEscapesSandboxError",
@@ -48,9 +50,11 @@ __all__ = [
     "UnsupportedImageTypeError",
     "WebFetchError",
     "WebFetcher",
+    "is_git_repo",
     "register_command_tool",
     "register_default_tools",
     "register_file_editing_tools",
+    "register_git_tools",
     "register_image_tools",
     "register_search_tools",
     "register_web_tools",
@@ -67,9 +71,13 @@ def register_default_tools(
     web_timeout: float = 15.0,
     max_image_bytes: int = 5_000_000,
     replace: bool = False,
-) -> tuple[FileEditingTools, CommandRunner, SearchTools, WebFetcher, ImageTools]:
+) -> tuple[
+    FileEditingTools, CommandRunner, SearchTools, WebFetcher, ImageTools, Optional[GitTools]
+]:
     """Register read_file, write_file, apply_patch, run_command, glob_files,
-    search_text, web_fetch, and read_image.
+    search_text, web_fetch, read_image, and — if ``project_root`` is a git
+    repository — git_status/git_diff/git_log/git_add/git_commit/git_branch/
+    git_push (and open_pull_request, if the ``gh`` CLI is available).
 
     Args:
         registry: Registry to register into.
@@ -95,9 +103,11 @@ def register_default_tools(
 
     Returns:
         The ``(FileEditingTools, CommandRunner, SearchTools, WebFetcher,
-        ImageTools)`` instances backing the registered tools, so a caller
-        (a test, or an agent factory that wants to share state across a
-        run) can invoke them directly without going through the registry.
+        ImageTools, Optional[GitTools])`` instances backing the registered
+        tools, so a caller (a test, or an agent factory that wants to share
+        state across a run) can invoke them directly without going through
+        the registry. The last element is ``None`` when ``project_root``
+        isn't a git repository — see :func:`register_git_tools`.
     """
     files = register_file_editing_tools(registry, project_root, replace=replace)
     shell = register_command_tool(
@@ -114,4 +124,5 @@ def register_default_tools(
     image = register_image_tools(
         registry, project_root, max_image_bytes=max_image_bytes, replace=replace
     )
-    return files, shell, search, web, image
+    git = register_git_tools(registry, project_root, replace=replace)
+    return files, shell, search, web, image, git

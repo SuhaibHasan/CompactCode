@@ -2,7 +2,8 @@
 
 The first capability built *on* the framework rather than part of it:
 `read_file`, `write_file`, `apply_patch`, `glob_files`, `search_text`,
-`run_command`, `web_fetch`, and `read_image`, registered through the
+`run_command`, `web_fetch`, `read_image`, and (in a git repository) a
+small set of git tools — see [below](#git-tools) — registered through the
 ordinary [`ToolRegistry`](registry.md) — nothing about the
 [agent loop](agent.md), executor, cache, or
 [approval gate](guardrails.md) needed to change to add them.
@@ -14,13 +15,15 @@ from agentmeshai.registry import ToolRegistry
 from agentmeshai.tools import register_default_tools
 
 registry = ToolRegistry()
-files, shell, search, web, image = register_default_tools(registry, project_root="/path/to/project")
+files, shell, search, web, image, git = register_default_tools(registry, project_root="/path/to/project")
 ```
 
-`register_default_tools` registers all eight tools and returns the five
-objects backing them (`FileEditingTools`, `CommandRunner`, `SearchTools`,
-`WebFetcher`, `ImageTools`), in case a caller wants to invoke a tool
-directly — or inspect its state — without going through the registry.
+`register_default_tools` registers every tool that applies and returns
+the six objects backing them (`FileEditingTools`, `CommandRunner`,
+`SearchTools`, `WebFetcher`, `ImageTools`, and `Optional[GitTools]`), in
+case a caller wants to invoke a tool directly — or inspect its state —
+without going through the registry. `git` comes back `None` for a
+project that isn't a git repository — see [below](#git-tools).
 
 To gate a mutating tool behind human approval, list it in
 [`AgentConfig.requires_approval_for`](agent.md) exactly as any other tool:
@@ -200,6 +203,69 @@ as `read_file`, no network or write access involved. Registered by
 boundary matching `web_fetch`'s and MCP's own, not a technical
 limitation (nothing about `read_image` is unsafe there too).
 
+## Git tools
+
+Registered only when `project_root` is actually inside a git working tree
+(`git rev-parse --is-inside-work-tree`, checked once at registration
+time) — for any other project, none of these are registered at all, and
+`register_default_tools`'s `git` return value is `None`. This
+auto-detection *is* the awareness mechanism: unlike MCP's explicit
+`--mcp-config` opt-in, there is no flag to turn git tools on or off —
+either the project is a git repo and the model can see that, or it
+isn't and the tools simply don't exist for that run.
+
+Wired into `compy do`, `compy fix`, and `compy chat` (registered by
+`register_default_tools`, same as every other default tool). Not
+`compy scan` — its nodes are deliberately read-only *by construction*
+(see above), and `git_add`/`git_commit`/`git_push` are exactly the kind
+of mutation that invariant exists to rule out.
+
+- **`git_status()`** — current branch, staged/unstaged/untracked paths,
+  and a `clean` flag. Parses `git status --porcelain=v1 --branch`,
+  handling a fresh repository with no commits yet
+  (`"## No commits yet on main"`) and a detached `HEAD` (`"## HEAD (no
+  branch)"`) as well as the ordinary tracking-branch case.
+- **`git_diff(staged=False, path=None)`** — unstaged or staged diff,
+  optionally restricted to one path. Output is truncated past
+  `max_output_chars` (default 20,000) the same way `run_command`'s is,
+  with a `truncated` flag.
+- **`git_log(max_count=10)`** — the most recent commits (hash, author,
+  date, message), newest first. An empty list on a repository with no
+  commits yet is a normal result, not an error.
+- **`git_add(paths)`** — stages exactly the given paths. Requires at
+  least one non-empty path (`ValueError`) — there is no "stage
+  everything" call, matching the Git Safety Protocol's own "prefer
+  adding specific files by name" default.
+- **`git_commit(message)`** — commits whatever is currently staged.
+  Requires a non-empty message (`ValueError`) and refuses
+  (`{"success": False, ...}`) if nothing is staged — it never stages
+  anything on your behalf; `git_add` the files you want committed first.
+- **`git_branch(name, create=True)`** — creates and switches to a new
+  branch, or (`create=False`) switches to an existing one.
+- **`git_push(remote="origin", branch=None, set_upstream=True)`** —
+  pushes the current branch (or an explicit one) to `remote`. There is
+  no `--force` option anywhere in this tool's signature — structurally,
+  not just by default, matching the Git Safety Protocol's "never
+  force-push" unless explicitly asked.
+- **`open_pull_request(title, body="", base=None)`** — shells out to the
+  `gh` CLI. Only registered when `gh` is actually installed *and* the
+  repository has a GitHub-style remote (`git remote get-url origin`
+  containing `github.com`), checked once at construction time and
+  exposed as `GitTools.pr_tool_available` — a project without both
+  simply never sees this tool offered, rather than offering one that
+  would immediately fail.
+
+`git_push` and `open_pull_request` (when available) are gated behind
+approval by default in every mode that wires them in — visible to
+others and hard to reverse, the same reasoning `apply_patch` and an
+untrusted MCP tool are gated for — independent of each mode's own
+file-edit autonomy flag (`--auto-approve` in chat, `--yes` in fix and
+task mode); see `GitTools.gated_tool_names` and
+[`mcp.md`](mcp.md#trust-and-the-approval-gate)'s identical pattern for
+MCP tools. `git_status`/`git_diff`/`git_log`/`git_add`/`git_commit`/
+`git_branch` are not gated — read-only or locally-reversible (an
+uncommitted stage or a local branch checkout costs nothing to undo).
+
 ## Known limitations
 
 - **The result cache doesn't know these tools mutate the filesystem.**
@@ -242,3 +308,13 @@ limitation (nothing about `read_image` is unsafe there too).
   In practice this is a negligible gap: an ordinary screenshot or
   diagram is nowhere near that resolution, and the file-size cap alone
   already rules out most oversized images.
+- **No `--force` push, and no merge/rebase/stash tools at all.** The git
+  tools cover the everyday stage/commit/branch/push/PR loop, not
+  conflict resolution or history rewriting — a structural choice (see
+  above), not an oversight, but it means a merge conflict or a needed
+  `git stash` still has to go through `run_command`.
+- **`open_pull_request` doesn't review, merge, or watch the PR it
+  opens.** It only shells out to `gh pr create` and returns the URL —
+  there is no equivalent here of this repository's own PR-babysitting
+  workflow (autofixing CI, responding to review comments) for a PR the
+  agent itself opened.

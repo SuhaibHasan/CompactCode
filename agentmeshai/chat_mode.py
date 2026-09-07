@@ -72,11 +72,17 @@ SYSTEM_PROMPT = (
     "text. You also have web_fetch, read-only and not sandboxed, for "
     "reading documentation, an API reference, or an issue page when that "
     "would help, and read_image to see a screenshot, diagram, or UI "
-    "mockup in the project directly if the developer references one. "
-    "Conversation history persists across turns, so you can refer back "
-    "to earlier exchanges. The developer may redirect or interrupt what "
-    "you were doing at any point — follow their latest message rather "
-    "than a plan from a few turns ago, if the two conflict."
+    "mockup in the project directly if the developer references one. If "
+    "this project is a git repository, you also have git_status/"
+    "git_diff/git_log (read-only), git_add/git_commit, git_branch, and "
+    "git_push — check git_status if you need to know the current branch "
+    "or whether there are uncommitted changes, and stage/commit "
+    "explicitly (git_add specific files, never everything) rather than "
+    "assuming what should be included. Conversation history persists "
+    "across turns, so you can refer back to earlier exchanges. The "
+    "developer may redirect or interrupt what you were doing at any "
+    "point — follow their latest message rather than a plan from a few "
+    "turns ago, if the two conflict."
 )
 
 
@@ -288,7 +294,7 @@ class ChatSession:
                 one session).
         """
         registry = ToolRegistry()
-        register_default_tools(
+        _, _, _, _, _, git = register_default_tools(
             registry, project_root, confine_command_paths=confine_command_paths
         )
         if mcp_toolset is not None:
@@ -304,6 +310,7 @@ class ChatSession:
             requires_approval_for=(
                 ([] if auto_approve else ["apply_patch"])
                 + (mcp_toolset.gated_tool_names if mcp_toolset is not None else [])
+                + (git.gated_tool_names if git is not None else [])
             ),
             model_override=model if router is not None else None,
         )
