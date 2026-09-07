@@ -26,6 +26,7 @@ from .context_compression import ContextOptimizer
 from .event_log import EventLog
 from .guardrails import BudgetExceededError, BudgetGuard
 from .mcp_integration import MCPToolset
+from .memory import append_memory_note, build_system_prompt
 from .models import AgentConfig, EventType, RunState, RunStatus
 from .registry import ToolRegistry
 from .router import ModelRouter
@@ -236,7 +237,10 @@ class ChatSession:
 
         Args:
             project_root: Directory the file-editing/shell tools are
-                sandboxed to.
+                sandboxed to. If it has a ``COMPY.md`` file, its content
+                is prepended to the system prompt — see
+                :mod:`agentmeshai.memory` and this session's own
+                `remember()`.
             client: Anthropic client for the direct (non-routed) path.
             router: Enables model routing for this session. Omitted (the
                 default) means the agent talks directly to `client`.
@@ -303,7 +307,7 @@ class ChatSession:
         self.config = AgentConfig(
             name="chat",
             model=model or DEFAULT_MODEL,
-            system_prompt=SYSTEM_PROMPT,
+            system_prompt=build_system_prompt(SYSTEM_PROMPT, project_root),
             max_steps=max_steps,
             max_cost_usd=max_cost_usd,
             max_wall_clock_seconds=max_wall_clock_seconds,
@@ -322,6 +326,7 @@ class ChatSession:
             context_optimizer=context_optimizer,
             stream_callback=stream_callback,
         )
+        self.project_root = Path(project_root)
         self.messages: list[dict[str, Any]] = []
         self.log = EventLog(path=event_log_path, run_id="chat-session")
         self.turn_count = 0
@@ -425,6 +430,28 @@ class ChatSession:
 
         self._accumulate(state)
         return state
+
+    def remember(self, note: str) -> Path:
+        """Append `note` to this project's `COMPY.md` (see
+        `agentmeshai.memory`) — the `/remember` chat command's engine.
+
+        Only ever called in direct response to the developer's own
+        `/remember <note>`, never by the model deciding for itself —
+        see `memory.append_memory_note`'s own docstring for why.
+
+        Takes effect starting with this *same* session's next turn:
+        `self.config` (the exact `AgentConfig` the underlying `Agent`
+        holds, not a copy) has its `system_prompt` rebuilt from the
+        just-updated `COMPY.md` right here, and `Agent` reads
+        `config.system_prompt` fresh on every model call — no session
+        restart needed to see a note you just asked it to remember.
+
+        Returns:
+            The path written to.
+        """
+        path = append_memory_note(self.project_root, note)
+        self.config.system_prompt = build_system_prompt(SYSTEM_PROMPT, self.project_root)
+        return path
 
     def _accumulate(self, state: RunState) -> None:
         """Fold one turn's events into the session's running totals."""

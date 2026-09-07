@@ -12,12 +12,15 @@ at a real codebase.
 `git_log`/`git_add`/`git_commit`/`git_branch`/`git_push`/
 `open_pull_request`), a context optimizer that compresses
 oversized tool output before it reaches the model, a model router that
-chooses which provider handles each call, and four CLI commands built
-on all three — `compy do "<task>"` (single-agent), `compy scan [path]`
+chooses which provider handles each call, project memory (a checked-in
+`COMPY.md`, read into every run), and five CLI commands built on all of
+that — `compy do "<task>"` (single-agent), `compy scan [path]`
 (a parallel task-graph code review), `compy fix <finding-id>`
-(approval-gated fixes for what scan found), and `compy chat`
-(a persistent, multi-turn REPL) — are what's here so far. This completes
-the full build sequence; see [Build sequence](#build-sequence) below.
+(approval-gated fixes for what scan found), `compy chat`
+(a persistent, multi-turn REPL), and `compy remember "<note>"` (record a
+project convention for every future run) — are what's here so far. This
+completes the full build sequence; see [Build sequence](#build-sequence)
+below.
 
 Running `compy` with no subcommand at all is the primary, interactive
 surface — it's exactly `compy chat`. `scan`/`fix` are also reachable from
@@ -186,6 +189,18 @@ given run configures a `ContextOptimizer`.
   one-approval-per-finding limit, and task mode (unattended) resolves by
   a blanket `--yes`-or-deny policy since there's nobody to ask.
   → [`docs/mcp.md`](docs/mcp.md)
+- **Project memory** — a checked-in `COMPY.md` file, read into `compy
+  do`/`compy fix`/`compy chat`'s system prompt on every run, closing the
+  cold-start gap: a convention recorded once (the real test command, a
+  file to never touch, why some pattern that looks like a bug isn't) is
+  there again next time, for every mode. Appended to only on explicit
+  request — `/remember <note>` inside `compy chat` (takes effect on that
+  same session's very next turn), or `compy remember "<note>"` from the
+  CLI — never by the model deciding for itself what's worth remembering,
+  the same shape Claude Code's own `CLAUDE.md`-plus-`#` convention has.
+  Not wired into `compy scan`, whose per-file nodes demand a strict
+  JSON-only output free-form project prose would risk breaking.
+  → [`docs/memory.md`](docs/memory.md)
 
 ## Documentation
 
@@ -369,6 +384,14 @@ Known and deliberate, so you can judge whether this fits:
   session shape, so it's `compy fix`'s own CLI flag only. An abandoned
   branch (a run that fixed nothing) is left behind locally rather than
   deleted — harmless, since nothing was ever pushed to it.
+- **`COMPY.md` is one flat, unstructured file — no sectioning, no
+  per-note removal short of hand-editing it, and it isn't wired into
+  `compy scan`** (whose per-file nodes demand a strict JSON-only output
+  that free-form project prose would risk breaking). A note recorded
+  during one `compy do`/`compy fix` run only ever helps a *later*
+  invocation — there's no mid-run equivalent of `compy chat`'s live
+  system-prompt rebuild for a one-shot run. See
+  [`docs/memory.md`](docs/memory.md#known-limitations).
 - **`run_turn`/`resume_turn` (chat mode's engine) support no replay.**
   There is no `replay_from` for either — a chat session's later turns
   aren't a fixed, reproducible script the way a `run()`'s single goal is,

@@ -20,6 +20,7 @@ from typing import Any, Optional, Union
 from .agent import Agent
 from .context_compression import ContextOptimizer
 from .mcp_integration import MCPToolset
+from .memory import build_system_prompt
 from .models import AgentConfig, EventType, RunState, RunStatus
 from .registry import ToolRegistry
 from .router import ModelRouter
@@ -117,7 +118,9 @@ def run_task(
         task_description: What to do, in natural language.
         project_root: Directory the file-editing and shell tools
             (:func:`~agentmeshai.tools.register_default_tools`) are
-            sandboxed to.
+            sandboxed to. If it has a ``COMPY.md`` file, its content is
+            prepended to the system prompt — see
+            :mod:`agentmeshai.memory`.
         client: Anthropic client for the direct (non-routed) path.
             Constructed lazily by :class:`~agentmeshai.agent.Agent` when
             omitted and no router is given.
@@ -190,7 +193,7 @@ def run_task(
     config = AgentConfig(
         name="task-mode",
         model=model or DEFAULT_MODEL,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=build_system_prompt(SYSTEM_PROMPT, project_root),
         max_steps=max_steps,
         max_cost_usd=max_cost_usd,
         max_wall_clock_seconds=max_wall_clock_seconds,

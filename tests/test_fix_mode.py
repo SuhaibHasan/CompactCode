@@ -800,3 +800,20 @@ def test_cli_fix_open_pr_preflight_error_is_reported_cleanly(tmp_path, monkeypat
     )
 
     assert exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+# Project memory (COMPY.md)
+# ---------------------------------------------------------------------------
+
+
+def test_fix_finding_injects_compy_md_into_the_system_prompt(tmp_path) -> None:
+    (tmp_path / "calc.py").write_text(BEFORE)
+    (tmp_path / "COMPY.md").write_text("This file uses tabs, not spaces.")
+    client = FakeClient([FakeResponse([text_block("not fixing this")], "end_turn")])
+
+    fix_finding(make_finding(), tmp_path, client=client, approve_fn=lambda f, p: True)
+
+    system_prompt = client.messages.calls[0]["system"]
+    assert "This file uses tabs, not spaces." in system_prompt
+    assert "Project memory (COMPY.md)" in system_prompt

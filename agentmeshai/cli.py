@@ -48,6 +48,7 @@ from .fix_mode import (
     run_fix,
 )
 from .mcp_integration import MCPSettings, MCPToolset
+from .memory import MEMORY_FILENAME, append_memory_note
 from .models import RunStatus
 from .router import ModelRouter, RouterSettings
 from .scan_mode import (
@@ -88,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_scan_subcommand(subparsers)
     _add_fix_subcommand(subparsers)
     _add_chat_subcommand(subparsers)
+    _add_remember_subcommand(subparsers)
     return parser
 
 
@@ -805,6 +807,31 @@ def _add_chat_subcommand(subparsers: "argparse._SubParsersAction") -> None:
     _add_router_and_optimizer_args(parser)
 
 
+def _add_remember_subcommand(subparsers: "argparse._SubParsersAction") -> None:
+    parser = subparsers.add_parser(
+        "remember",
+        help=f"Append a note to {MEMORY_FILENAME}, read into every future "
+        "compy do/fix/chat run in this project.",
+    )
+    parser.add_argument("note", help="What to remember.")
+    parser.add_argument(
+        "--project-root",
+        default=".",
+        help=f"Directory {MEMORY_FILENAME} lives in (created there if it "
+        "doesn't exist yet). Default: the current directory.",
+    )
+
+
+def _run_remember(args: argparse.Namespace) -> int:
+    try:
+        path = append_memory_note(args.project_root, args.note)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(f"Remembered in {path}.")
+    return 0
+
+
 def _interactive_chat_approve(
     pending: PendingChatApproval, *, read_line: Callable[[str], str] = input
 ) -> bool:
@@ -1259,8 +1286,20 @@ def _run_chat(args: argparse.Namespace) -> int:
                         "and, on approval, apply that finding's fix\n"
                         "/scan-verify <report-path> <finding-id> — check "
                         "whether a finding you fixed by hand is actually "
-                        "resolved, and update its status if so"
+                        "resolved, and update its status if so\n"
+                        f"/remember <note> — record a note in "
+                        f"{Path(args.project_root) / MEMORY_FILENAME}, read "
+                        "into every future compy do/fix/chat run in this "
+                        "project (effective immediately in this session too)"
                     )
+                    continue
+                if command == "/remember":
+                    note = " ".join(cmd_args).strip()
+                    if not note:
+                        print("Usage: /remember <note to remember for future sessions>")
+                        continue
+                    path = session.remember(note)
+                    print(f"Remembered in {path}.")
                     continue
                 if command == "/scan":
                     print(
@@ -1363,7 +1402,7 @@ def _run_chat(args: argparse.Namespace) -> int:
 #: Every real subcommand name — used only to decide whether a bare
 #: ``compy`` invocation (no subcommand at all) should default to `chat`,
 #: not to validate input (argparse itself rejects an unknown one).
-_KNOWN_COMMANDS = {"do", "scan", "fix", "chat"}
+_KNOWN_COMMANDS = {"do", "scan", "fix", "chat", "remember"}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1391,6 +1430,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _run_fix(args)
     if args.command == "chat":
         return _run_chat(args)
+    if args.command == "remember":
+        return _run_remember(args)
     parser.error(f"Unknown command: {args.command}")  # pragma: no cover
     return 2  # pragma: no cover
 

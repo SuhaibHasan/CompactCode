@@ -334,3 +334,29 @@ def test_cli_enables_router_from_settings_file(tmp_path, monkeypatch) -> None:
 
     assert captured["router"] is not None
     assert captured["router"].settings.default_model == "claude-sonnet-5"
+
+
+# ---------------------------------------------------------------------------
+# Project memory (COMPY.md)
+# ---------------------------------------------------------------------------
+
+
+def test_run_task_injects_compy_md_into_the_system_prompt(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    (project / "COMPY.md").write_text("Never modify calc.py directly -- it's generated.")
+    client = FakeClient([FakeResponse([text_block("noted")], "end_turn")])
+
+    run_task("do nothing", project, client=client)
+
+    system_prompt = client.messages.calls[0]["system"]
+    assert "Never modify calc.py directly" in system_prompt
+    assert "Project memory (COMPY.md)" in system_prompt
+
+
+def test_run_task_without_compy_md_sends_the_plain_system_prompt(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient([FakeResponse([text_block("noted")], "end_turn")])
+
+    run_task("do nothing", project, client=client)
+
+    assert "Project memory" not in client.messages.calls[0]["system"]

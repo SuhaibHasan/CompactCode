@@ -40,7 +40,7 @@ printed as if the task succeeded.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--project-root` | `.` | Sandbox root for `read_file`/`write_file`/`apply_patch`/`glob_files`/`search_text`/`run_command`/`read_image` (`web_fetch` is also available, but isn't sandboxed to this — see [`tools.md`](tools.md#web_fetchurl)). If this is a git repository, the [git tools](tools.md#git-tools) are also registered automatically — no flag needed. |
+| `--project-root` | `.` | Sandbox root for `read_file`/`write_file`/`apply_patch`/`glob_files`/`search_text`/`run_command`/`read_image` (`web_fetch` is also available, but isn't sandboxed to this — see [`tools.md`](tools.md#web_fetchurl)). If this is a git repository, the [git tools](tools.md#git-tools) are also registered automatically — no flag needed. If it has a `COMPY.md`, its content is prepended to the system prompt — see [`memory.md`](memory.md). |
 | `--model` | `claude-sonnet-5` | Direct model choice with no router; forces this model over the router's own default with one. |
 | `--max-cost` | `2.0` (USD) | Hard budget ceiling — the "sane default per-task budget," override per invocation. |
 | `--max-steps` | `30` | Hard ceiling on reasoning/tool-call steps. |
@@ -76,6 +76,15 @@ uncommitted. `git_push`/`open_pull_request` are gated exactly like an
 untrusted MCP tool call — resolved by `--yes`, same as [MCP
 tools](#mcp-tools) above, since `run_task`'s resolution loop treats
 every gated call the same regardless of source.
+
+## Project memory
+
+If `--project-root` has a `COMPY.md`, its content is prepended to the
+system prompt on every run — conventions, gotchas, or context recorded
+by a person via `/remember` (in `compy chat`) or `compy remember`, never
+by the model itself. See [`memory.md`](memory.md) for the full picture,
+including why a note recorded during one `compy do` run can only ever
+help a *later* invocation, not the one still running.
 
 ## Budget behavior
 

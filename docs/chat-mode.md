@@ -173,13 +173,41 @@ session instead of a separate invocation:
   actually gone (`scan_mode.verify_finding`) and marks it `"fixed"` in the
   report if so — left `"open"` if the issue is still there, or the check
   itself was inconclusive (never guessed).
+- **`/remember <note>`** — appends `<note>` to this project's `COMPY.md`
+  (see [Project memory](#project-memory--remember) below), and updates
+  this session's own live system prompt so it's already in effect on the
+  very next turn, not just for a future session.
 
-Each of the three prints its own result directly to the terminal; none of
-it becomes part of `session.messages`, so a later ordinary chat turn
-doesn't automatically "know" a scan ran or a finding was fixed unless you
-mention it yourself — a real (documented, not yet closed) gap, not an
+Each of the first three prints its own result directly to the terminal;
+none of it becomes part of `session.messages`, so a later ordinary chat
+turn doesn't automatically "know" a scan ran or a finding was fixed unless
+you mention it yourself — a real (documented, not yet closed) gap, not an
 oversight, in the same spirit as [Known limitations](#known-limitations)
 below.
+
+## Project memory (`/remember`)
+
+If `--project-root` has a `COMPY.md`, its content is prepended to the
+system prompt at session start — conventions, gotchas, or context
+recorded by a person, never by the model itself. See
+[`memory.md`](memory.md) for the full picture (why it's manual-only, the
+truncation cap, and why `compy scan` doesn't get it).
+
+`/remember <note>` is this session's way of adding to it without leaving
+the terminal:
+
+```
+you> /remember Never touch legacy/ -- it's frozen and unmaintained.
+Remembered in ./COMPY.md.
+```
+
+Unlike `compy do`/`compy fix` (each a fresh, one-shot run), `compy chat`
+is long-lived, so `ChatSession.remember()` doesn't just write the file —
+it rebuilds `self.config.system_prompt` from `COMPY.md`'s new content, in
+place, on the exact `AgentConfig` the session's `Agent` already holds.
+`Agent` reads `config.system_prompt` fresh on every model call, so a note
+you `/remember` mid-session is already in effect on that same session's
+very next turn — no restart needed.
 
 ## Mid-run interruption
 
@@ -285,7 +313,7 @@ exact guard rather than inventing session-specific wording.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--project-root` | `.` | Sandbox root for the file-editing/shell tools. If this is a git repository, the [git tools](tools.md#git-tools) are also registered automatically — no flag needed. |
+| `--project-root` | `.` | Sandbox root for the file-editing/shell tools. If this is a git repository, the [git tools](tools.md#git-tools) are also registered automatically — no flag needed. If it has a `COMPY.md`, its content is prepended to the system prompt — see [Project memory](#project-memory--remember) below. |
 | `--auto-approve` | off | Skip the `apply_patch` prompt for the whole session. |
 | `--stream`/`--no-stream` | on | Print each turn's answer as it arrives instead of all at once. No effect with `--router-settings` — see [Streaming](#streaming). |
 | `--max-cost` | `2.0` | USD budget ceiling per turn. |
@@ -385,3 +413,7 @@ ever concerns `apply_patch`.
   is deliberate: interrupting a tool call already in progress would risk
   a half-applied patch or a killed-mid-write process, not just a
   slower-than-liked wait.
+- **`/remember` is one flat, growing file, never parsed or pruned.** See
+  [`memory.md`](memory.md#known-limitations) for the rest — no per-note
+  editing/removal short of hand-editing `COMPY.md`, and it isn't wired
+  into `compy scan` at all.

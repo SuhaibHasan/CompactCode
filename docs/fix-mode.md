@@ -97,7 +97,7 @@ run's own events — never just the model's self-report:
 | `--all` | off | Fix every matching finding instead of just one. |
 | `--file PATH` | — | With `--all`, restrict to one file's findings. |
 | `--findings-json PATH` | `findings.json` | Where to read findings from. |
-| `--project-root` | `.` | Sandbox root for the file-editing/shell tools. If this is a git repository, the [git tools](tools.md#git-tools) are also registered automatically — no flag needed. |
+| `--project-root` | `.` | Sandbox root for the file-editing/shell tools. If this is a git repository, the [git tools](tools.md#git-tools) are also registered automatically — no flag needed. If it has a `COMPY.md`, its content is prepended to the system prompt — see [`memory.md`](memory.md). |
 | `--yes` | off | Auto-approve every `apply_patch` call — see above. |
 | `--open-pr` | off | Commit every fix from this run onto one new branch and open one pull request for all of them, instead of leaving them in the working tree. See [`--open-pr`](#-open-pr) below. |
 | `--max-cost`, `--max-steps`, `--max-wall-clock` | `1.0` / `10` / `180` | Per-finding budget ceilings (not a total across all findings). |
@@ -213,6 +213,12 @@ A precondition failing, a denied PR-level approval, or `git_add`/
 reported the same way — plainly, in `FixSummary.pull_request` (rendered
 as the "Pull request: ..." line above) — never silently, and never
 mistaken for a successful PR.
+
+## Project memory
+
+If `--project-root` has a `COMPY.md`, its content is prepended to every
+finding's system prompt (both variants of it — with or without
+`--open-pr`). See [`memory.md`](memory.md).
 
 ## The `/scan-fix` chat command
 

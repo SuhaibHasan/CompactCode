@@ -1050,3 +1050,68 @@ def test_cli_chat_interrupts_a_running_turn_and_redirects_to_the_new_message(
     assert exit_code == 0
     assert "[Interrupted" in out
     assert "assistant> redirected answer" in out
+
+
+# ---------------------------------------------------------------------------
+# Project memory (COMPY.md) / `/remember`
+# ---------------------------------------------------------------------------
+
+
+def test_chat_session_injects_compy_md_into_the_system_prompt(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    (project / "COMPY.md").write_text("Always use type hints in this project.")
+    client = FakeClient([FakeResponse([text_block("ok")], "end_turn")])
+    session = ChatSession(project, client=client)
+
+    session.send("hi")
+
+    system_prompt = client.messages.calls[0]["system"]
+    assert "Always use type hints in this project." in system_prompt
+    assert "Project memory (COMPY.md)" in system_prompt
+
+
+def test_chat_session_remember_writes_compy_md_and_updates_the_live_prompt(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient(
+        [FakeResponse([text_block("first")], "end_turn"), FakeResponse([text_block("second")], "end_turn")]
+    )
+    session = ChatSession(project, client=client)
+
+    session.send("hi")
+    assert "Project memory" not in client.messages.calls[0]["system"]
+
+    path = session.remember("Build with `make build`, not raw setup.py.")
+    assert path == project / "COMPY.md"
+    assert "Build with `make build`, not raw setup.py." in path.read_text()
+
+    session.send("hi again")
+    assert "Build with `make build`, not raw setup.py." in client.messages.calls[1]["system"]
+
+
+def test_cli_chat_remember_command_appends_a_note(tmp_path, monkeypatch, capsys) -> None:
+    project = sample_repo(tmp_path)
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)
+    inputs = iter(["/remember Run integration tests with --slow.", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    content = (project / "COMPY.md").read_text()
+    assert "Run integration tests with --slow." in content
+    out = capsys.readouterr().out
+    assert "Remembered in" in out
+
+
+def test_cli_chat_remember_with_no_note_shows_usage(tmp_path, monkeypatch, capsys) -> None:
+    project = sample_repo(tmp_path)
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)
+    inputs = iter(["/remember", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    assert not (project / "COMPY.md").exists()
+    out = capsys.readouterr().out
+    assert "Usage: /remember" in out

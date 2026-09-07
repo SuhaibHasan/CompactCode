@@ -26,6 +26,7 @@ For end-to-end runnable programs, see [`../examples/`](../examples/).
 | [`fix-mode.md`](fix-mode.md) | `agentmeshai.fix_mode` | The `compy fix <finding-id>` / `compy fix --all --file <path>` CLI commands: one finding at a time through the single-agent loop, `apply_patch` gated behind the framework's own approval mechanism, outcomes (fixed/skipped/failed) computed from the run's own events rather than the model's self-report, and `--open-pr` to commit every fix in a run onto one new branch and open one pull request for all of them |
 | [`chat-mode.md`](chat-mode.md) | `agentmeshai.chat_mode`, `agentmeshai.cli` | The `compy chat` CLI command (also `compy` with no subcommand): a persistent, multi-turn REPL built on `Agent`'s new `run_turn`/`resume_turn` methods, history that survives across turns in a live in-memory message list, the same approval gate as fix mode (multiple pauses per turn allowed), running token/cost totals via `/cost` and a session summary on exit, `/scan`/`/scan-fix`/`/scan-verify` slash commands bringing scan mode and fix mode into the same session, and mid-run interruption (type + Enter while a turn is running to redirect it) via `cancel_check` |
 | [`mcp.md`](mcp.md) | `agentmeshai.mcp_integration` | Connects external MCP servers' tools onto an ordinary `ToolRegistry` (namespaced, approval-gated by default, replay-safe with zero special-casing), via a background-thread sync/async bridge — wired into `compy do`/`compy fix`/`compy chat` |
+| [`memory.md`](memory.md) | `agentmeshai.memory` | A checked-in `COMPY.md` file read into `compy do`/`compy fix`/`compy chat`'s system prompt every run, appended to only on explicit request (`/remember` in chat, `compy remember` from the CLI) — never by the model deciding for itself |
 
 ## Reading order
 
@@ -66,6 +67,10 @@ If you're new to the repo:
     `chat-mode.md` (each resolving a gated call differently — a blanket
     policy, a one-per-finding decision, or a real human prompt — so read
     all three first).
+13. **`memory.md`** — the smallest module here: no new tool, no new
+    agent primitive, just one seam (`build_system_prompt`) every mode in
+    `task-mode.md`/`fix-mode.md`/`chat-mode.md` calls at construction
+    time, so it reads easily last.
 
 ## Module layout
 
@@ -84,6 +89,7 @@ agentmeshai/
   fix_mode.py           # run_fix, fix_finding, FixSummary — the `compy fix` engine
   chat_mode.py          # ChatSession, ChatSessionSummary — the `compy chat` engine
   mcp_integration.py    # MCPToolset, MCPServerConnection — external MCP servers as tools
+  memory.py             # build_system_prompt, append_memory_note — COMPY.md, read every run, appended to via /remember
   cli.py                # argparse entry point installed as the `compy` console script
   tools/
     filesystem.py     # FileEditingTools — read_file, write_file, apply_patch

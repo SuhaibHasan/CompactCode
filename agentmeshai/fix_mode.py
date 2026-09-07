@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional, Union
 from .agent import Agent
 from .context_compression import ContextOptimizer
 from .mcp_integration import MCPToolset
+from .memory import build_system_prompt
 from .models import AgentConfig, Event, EventType, RunState, RunStatus
 from .registry import ToolRegistry
 from .router import ModelRouter
@@ -444,7 +445,7 @@ def fix_finding(
     config = AgentConfig(
         name=f"fix-{finding.id}",
         model=model or DEFAULT_MODEL,
-        system_prompt=_system_prompt(open_pr),
+        system_prompt=build_system_prompt(_system_prompt(open_pr), project_root),
         max_steps=max_steps,
         max_cost_usd=max_cost_usd,
         max_wall_clock_seconds=max_wall_clock_seconds,
