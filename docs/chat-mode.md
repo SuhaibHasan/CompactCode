@@ -82,9 +82,12 @@ from agentmeshai.chat_mode import ChatSession
 session = ChatSession(
     "./myproject",
     auto_approve=False,          # a real prompt before every apply_patch
-    max_cost_usd=2.0,            # per-turn ceiling, not a session total
+    max_cost_usd=2.0,            # per-turn ceiling
     max_steps=30,                # per-turn
     max_wall_clock_seconds=600.0,  # per-turn
+    session_max_cost_usd=20.0,   # whole-session ceiling, on top of the per-turn one
+    session_max_turns=200,       # whole-session ceiling
+    session_max_wall_clock_seconds=4 * 3600.0,  # whole-session ceiling
     event_log_path=None,         # None = in-memory only, opt-in to record
 )
 
@@ -127,7 +130,37 @@ happens to run many turns.
 The CLI prints a compact one-line version of tokens/cost after every turn
 and on `/cost`, and the full multi-line `format_chat_summary()` rendering
 once, on exit (`/exit`, `/quit`, Ctrl-D, or Ctrl-C) — the same summary
-whether the session ran zero turns or many.
+whether the session ran zero turns or many. When a session-wide ceiling
+was hit, the summary also carries a `Budget: EXCEEDED — ...` line naming
+which one and its values at the breach.
+
+## Session-wide budget ceilings
+
+Each turn's own `max_cost_usd`/`max_steps`/`max_wall_clock_seconds` bound
+that one turn — a framework `AgentConfig` ceiling is inherently per-run,
+and a chat turn is one run. On top of those, `session_max_cost_usd`,
+`session_max_turns`, and `session_max_wall_clock_seconds` bound the whole
+session, checked against its cumulative totals (the same numbers
+`summary()` reports) before every new turn starts — reusing the exact
+`BudgetGuard` a single run's own ceilings go through, just at session
+granularity instead of per-run. Any of the three can be set to `None` (or
+passed as `0`/negative via the CLI flags) to disable it.
+
+Once any one is reached, `send()` refuses immediately — no further model
+call is made, not even a cheap one — and keeps refusing for the rest of
+the session's life, even if a later check would technically no longer
+trip (a session that hit its turn ceiling doesn't un-trip just because no
+more turns are being counted against it). The refused turn comes back
+with `status=RunStatus.BUDGET_EXCEEDED` and `final_answer=None`, exactly
+like a per-turn budget breach reads, and `session.session_budget_exceeded`
+holds the reason for the rest of the session's life. `agent chat`'s REPL
+prints that reason and stops prompting rather than bounce every further
+message off the same refusal.
+
+The breach message names the limit using `BudgetGuard`'s own vocabulary
+(`"steps"` for the turn ceiling, `"cost_usd"`, `"wall_clock_seconds"`) —
+the same terminology a per-run budget breach uses, since this reuses that
+exact guard rather than inventing session-specific wording.
 
 ## Flags
 
@@ -135,19 +168,16 @@ whether the session ran zero turns or many.
 |---|---|---|
 | `--project-root` | `.` | Sandbox root for the file-editing/shell tools. |
 | `--auto-approve` | off | Skip the `apply_patch` prompt for the whole session. |
-| `--max-cost` | `2.0` | USD budget ceiling *per turn* (not a session total). |
+| `--max-cost` | `2.0` | USD budget ceiling per turn. |
 | `--max-steps` | `30` | Reasoning/tool-call step ceiling per turn. |
 | `--max-wall-clock` | `600.0` | Wall-clock ceiling per turn, in seconds. |
+| `--session-max-cost` | `20.0` | USD budget ceiling for the whole session, on top of the per-turn one. `0` or negative disables it. |
+| `--session-max-turns` | `200` | Turn ceiling for the whole session. `0` or negative disables it. |
+| `--session-max-wall-clock` | `14400.0` (4h) | Wall-clock ceiling for the whole session, in seconds. `0` or negative disables it. |
 | `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `agent do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
 
 ## Known limitations
 
-- **Budget ceilings are per turn, not per session.** Each `run_turn`/
-  `resume_turn` call gets its own fresh `AgentConfig` allowance — a
-  framework-level ceiling is inherently per-run, and a chat turn is one
-  run. `session.summary()`'s cumulative totals are how the *session's*
-  spend is tracked and surfaced (via `/cost` and the exit summary); nothing
-  stops a long session from spending well past any single turn's ceiling.
 - **No replay support.** There is no `replay_from` for `run_turn`/
   `resume_turn` — a chat session's later turns aren't a fixed, reproducible
   script the way a `run()`'s single goal is, so nothing here can be

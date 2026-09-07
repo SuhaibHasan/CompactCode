@@ -21,6 +21,9 @@ from .chat_mode import (
     DEFAULT_MAX_COST_USD as CHAT_DEFAULT_MAX_COST_USD,
     DEFAULT_MAX_STEPS as CHAT_DEFAULT_MAX_STEPS,
     DEFAULT_MAX_WALL_CLOCK_SECONDS as CHAT_DEFAULT_MAX_WALL_CLOCK_SECONDS,
+    DEFAULT_SESSION_MAX_COST_USD as CHAT_DEFAULT_SESSION_MAX_COST_USD,
+    DEFAULT_SESSION_MAX_TURNS as CHAT_DEFAULT_SESSION_MAX_TURNS,
+    DEFAULT_SESSION_MAX_WALL_CLOCK_SECONDS as CHAT_DEFAULT_SESSION_MAX_WALL_CLOCK_SECONDS,
     ChatSession,
     ChatSessionSummary,
     PendingChatApproval,
@@ -547,6 +550,32 @@ def _add_chat_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         help="Wall-clock time ceiling per turn, in seconds "
         f"(default: {CHAT_DEFAULT_MAX_WALL_CLOCK_SECONDS}).",
     )
+    parser.add_argument(
+        "--session-max-cost",
+        type=float,
+        default=None,
+        metavar="USD",
+        help="USD budget ceiling for the whole session, on top of the "
+        f"per-turn one (default: {CHAT_DEFAULT_SESSION_MAX_COST_USD}; "
+        "pass 0 or a negative value to disable).",
+    )
+    parser.add_argument(
+        "--session-max-turns",
+        type=int,
+        default=None,
+        help="Turn ceiling for the whole session "
+        f"(default: {CHAT_DEFAULT_SESSION_MAX_TURNS}; pass 0 or a "
+        "negative value to disable).",
+    )
+    parser.add_argument(
+        "--session-max-wall-clock",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Wall-clock time ceiling for the whole session, in seconds "
+        f"(default: {CHAT_DEFAULT_SESSION_MAX_WALL_CLOCK_SECONDS}; pass "
+        "0 or a negative value to disable).",
+    )
     _add_router_and_optimizer_args(parser)
 
 
@@ -585,7 +614,17 @@ def format_chat_summary(summary: ChatSessionSummary) -> str:
     )
     lines.append(f"  Estimated cost: ${summary.total_cost_usd:.4f}")
     lines.append(f"  Duration: {summary.duration_seconds:.1f}s")
+    if summary.session_budget_exceeded is not None:
+        # Reported plainly, never silently: a session that stopped taking
+        # turns because it hit a ceiling should say so in the same
+        # summary a session that ended normally prints.
+        lines.append(f"  Budget: EXCEEDED — {summary.session_budget_exceeded}")
     return "\n".join(lines)
+
+
+def _none_if_disabled(value: Optional[float]) -> Optional[float]:
+    """Treat a CLI-supplied ``0`` or negative ceiling as "disabled"."""
+    return None if value is not None and value <= 0 else value
 
 
 def _run_chat(args: argparse.Namespace) -> int:
@@ -596,6 +635,14 @@ def _run_chat(args: argparse.Namespace) -> int:
         budget_kwargs["max_steps"] = args.max_steps
     if args.max_wall_clock is not None:
         budget_kwargs["max_wall_clock_seconds"] = args.max_wall_clock
+    if args.session_max_cost is not None:
+        budget_kwargs["session_max_cost_usd"] = _none_if_disabled(args.session_max_cost)
+    if args.session_max_turns is not None:
+        budget_kwargs["session_max_turns"] = _none_if_disabled(args.session_max_turns)
+    if args.session_max_wall_clock is not None:
+        budget_kwargs["session_max_wall_clock_seconds"] = _none_if_disabled(
+            args.session_max_wall_clock
+        )
 
     session = ChatSession(
         args.project_root,
@@ -625,6 +672,13 @@ def _run_chat(args: argparse.Namespace) -> int:
             continue
 
         state = session.send(user_input, approve_fn=approve_fn)
+        if session.session_budget_exceeded is not None:
+            # A session-wide ceiling was reached, by this turn or an
+            # earlier one -- no turn was attempted, and none after this
+            # would be either, so stop prompting rather than bounce every
+            # further message off the same refusal.
+            print(f"\n[BUDGET_EXCEEDED] {session.session_budget_exceeded}")
+            break
         if state.final_answer:
             print(f"\nassistant> {state.final_answer}")
         elif state.status.value != "COMPLETE":

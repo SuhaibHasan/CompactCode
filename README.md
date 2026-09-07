@@ -283,12 +283,14 @@ Known and deliberate, so you can judge whether this fits:
   `resume_turn` also only resumes in-process, from the live message list
   held in memory — unlike `resume()`, it cannot pick a paused turn back up
   from a different process via the event log.
-- **Chat mode's budget ceilings are per turn, not per session.** Each
-  turn gets its own fresh `AgentConfig` allowance (a framework-level
-  ceiling is inherently per-run); nothing stops a long session from
-  spending well past any single turn's ceiling in aggregate.
-  `session.summary()`'s cumulative totals (and the CLI's `/cost`) are how
-  the session's own running spend is tracked and surfaced.
+- **Chat mode now enforces session-wide budget ceilings on top of the
+  per-turn ones** (`--session-max-cost`/`--session-max-turns`/
+  `--session-max-wall-clock`, default $20 / 200 turns / 4 hours) —
+  checked against the session's cumulative totals before every new turn,
+  reusing the same `BudgetGuard` a single run's own ceilings go through.
+  Once reached, the session refuses every further turn and reports why,
+  in the same summary a session that ended normally prints. See
+  [`docs/chat-mode.md`](docs/chat-mode.md).
 - **`agent chat --auto-approve` is the same trade-off as `agent fix --yes`**
   — a real escape hatch, not a safe default, and it applies for the whole
   session rather than one call.

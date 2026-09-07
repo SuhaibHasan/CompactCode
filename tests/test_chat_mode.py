@@ -262,6 +262,97 @@ def test_chat_session_handles_multiple_pauses_in_one_turn(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Session-wide budget ceilings
+# ---------------------------------------------------------------------------
+
+
+def test_session_max_turns_refuses_further_turns_once_reached(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient(
+        [
+            FakeResponse([text_block("one")], "end_turn"),
+            FakeResponse([text_block("two")], "end_turn"),
+        ]
+    )
+    session = ChatSession(project, client=client, auto_approve=True, session_max_turns=2)
+
+    state1 = session.send("first")
+    state2 = session.send("second")
+    # A third send would be an AssertionError from FakeClient if the agent
+    # were actually asked to run a turn -- proving this one wasn't.
+    state3 = session.send("third")
+
+    assert state1.status is RunStatus.COMPLETE
+    assert state2.status is RunStatus.COMPLETE
+    assert state3.status is RunStatus.BUDGET_EXCEEDED
+    assert state3.final_answer is None
+    assert len(client.messages.calls) == 2  # the third truly never called out
+    assert session.summary().turns == 2  # the refused attempt doesn't count
+    assert session.session_budget_exceeded is not None
+    assert "steps" in str(session.session_budget_exceeded)
+
+
+def test_session_max_cost_refuses_once_reached(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient(
+        [
+            FakeResponse(
+                [text_block("expensive")],
+                "end_turn",
+                input_tokens=1_000_000,
+                output_tokens=1_000_000,
+            ),
+        ]
+    )
+    # Opus 5 pricing ($5/1M in + $25/1M out) puts one turn's cost at $30,
+    # comfortably over a $1 session ceiling.
+    session = ChatSession(project, client=client, auto_approve=True, session_max_cost_usd=1.0)
+
+    state1 = session.send("first")
+    state2 = session.send("second")
+
+    assert state1.status is RunStatus.COMPLETE
+    assert state2.status is RunStatus.BUDGET_EXCEEDED
+    assert len(client.messages.calls) == 1
+    assert "cost_usd" in str(session.session_budget_exceeded)
+
+
+def test_session_budget_exceeded_stays_tripped(tmp_path) -> None:
+    """Once reached, a session stays refused rather than being re-checked."""
+    project = sample_repo(tmp_path)
+    client = FakeClient([FakeResponse([text_block("one")], "end_turn")])
+    session = ChatSession(project, client=client, auto_approve=True, session_max_turns=1)
+
+    session.send("first")
+    state2 = session.send("second")
+    state3 = session.send("third")
+
+    assert state2.status is state3.status is RunStatus.BUDGET_EXCEEDED
+    assert len(client.messages.calls) == 1
+
+
+def test_session_ceilings_disabled_with_none(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient(
+        [FakeResponse([text_block(f"turn {i}")], "end_turn") for i in range(5)]
+    )
+    session = ChatSession(
+        project,
+        client=client,
+        auto_approve=True,
+        session_max_cost_usd=None,
+        session_max_turns=None,
+        session_max_wall_clock_seconds=None,
+    )
+
+    for i in range(5):
+        state = session.send(f"message {i}")
+        assert state.status is RunStatus.COMPLETE
+
+    assert session.session_budget_exceeded is None
+
+
+# ---------------------------------------------------------------------------
 # format_chat_summary
 # ---------------------------------------------------------------------------
 
@@ -281,6 +372,22 @@ def test_format_chat_summary_reports_everything() -> None:
     assert "1000 in / 200 out / 1200 total" in rendered
     assert "$0.0500" in rendered
     assert "12.3s" in rendered
+    assert "Budget" not in rendered  # nothing to report when it wasn't hit
+
+
+def test_format_chat_summary_reports_a_hit_session_budget() -> None:
+    summary = ChatSessionSummary(
+        turns=2,
+        files_touched=[],
+        total_input_tokens=10,
+        total_output_tokens=10,
+        total_cost_usd=1.0,
+        duration_seconds=1.0,
+        session_budget_exceeded="Budget exceeded: cost_usd reached 1.0 of a 1.0 limit.",
+    )
+    rendered = format_chat_summary(summary)
+    assert "Budget: EXCEEDED" in rendered
+    assert "cost_usd reached 1.0" in rendered
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +420,42 @@ def test_cli_chat_repl_runs_turns_and_prints_summary_on_exit(tmp_path, monkeypat
     assert "assistant> bye" in out
     assert "Session summary:" in out
     assert "Turns: 2" in out
+
+
+def test_cli_chat_repl_stops_prompting_once_session_budget_is_exceeded(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient([FakeResponse([text_block("hi")], "end_turn")])
+
+    def fake_chat_session(project_root, **kwargs):
+        return ChatSession(project_root, client=client, **{k: v for k, v in kwargs.items() if k != "client"})
+
+    monkeypatch.setattr("agentmeshai.cli.ChatSession", fake_chat_session)
+
+    # Three inputs canned, but the loop must stop itself after the second
+    # is refused -- if it asked for a third, `next(inputs)` would raise
+    # StopIteration and fail the test instead of a clean exit.
+    inputs = iter(["hello", "this one should be refused"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(
+        [
+            "chat",
+            "--project-root",
+            str(project),
+            "--auto-approve",
+            "--session-max-turns",
+            "1",
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "assistant> hi" in out
+    assert "[BUDGET_EXCEEDED]" in out
+    assert "Session summary:" in out
+    assert "Budget: EXCEEDED" in out
 
 
 def test_cli_chat_repl_exits_gracefully_on_eof(tmp_path, monkeypatch, capsys) -> None:

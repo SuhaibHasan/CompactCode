@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional, Union
 from .agent import Agent
 from .context_compression import ContextOptimizer
 from .event_log import EventLog
+from .guardrails import BudgetExceededError, BudgetGuard
 from .models import AgentConfig, EventType, RunState, RunStatus
 from .registry import ToolRegistry
 from .router import ModelRouter
@@ -34,6 +35,9 @@ __all__ = [
     "DEFAULT_MAX_STEPS",
     "DEFAULT_MAX_WALL_CLOCK_SECONDS",
     "DEFAULT_MODEL",
+    "DEFAULT_SESSION_MAX_COST_USD",
+    "DEFAULT_SESSION_MAX_TURNS",
+    "DEFAULT_SESSION_MAX_WALL_CLOCK_SECONDS",
     "ChatSession",
     "ChatSessionSummary",
     "PendingChatApproval",
@@ -46,6 +50,18 @@ DEFAULT_MODEL = "claude-sonnet-5"
 DEFAULT_MAX_COST_USD = 2.0
 DEFAULT_MAX_STEPS = 30
 DEFAULT_MAX_WALL_CLOCK_SECONDS = 600.0
+
+#: Session-wide ceilings, on top of the per-turn ones above. A framework
+#: budget ceiling (`AgentConfig`'s) is inherently per-run, so it alone
+#: cannot bound a whole multi-turn session — these are checked against
+#: the session's own cumulative totals before each new turn starts,
+#: reusing the same `BudgetGuard` a single run's ceilings go through.
+#: Generous enough not to interrupt an ordinary session; still a hard
+#: ceiling, not a substitute for one. Override for a genuinely
+#: long-running session.
+DEFAULT_SESSION_MAX_COST_USD = 20.0
+DEFAULT_SESSION_MAX_TURNS = 200
+DEFAULT_SESSION_MAX_WALL_CLOCK_SECONDS = 4 * 3600.0
 
 SYSTEM_PROMPT = (
     "You are a coding assistant in an interactive chat session with a "
@@ -91,6 +107,12 @@ class ChatSessionSummary:
         total_cost_usd: This session's running total (an estimate, not a
             billed amount).
         duration_seconds: Wall-clock time since the session started.
+        session_budget_exceeded: Set to the reason once a session-wide
+            ceiling (cost, turns, or wall-clock — see
+            ``ChatSession.session_max_*``) has been reached; ``None``
+            while the session is still within all of them. Reported
+            plainly rather than left for a caller to notice on their own,
+            the same way task mode reports a hit per-run budget.
     """
 
     turns: int
@@ -99,6 +121,7 @@ class ChatSessionSummary:
     total_output_tokens: int
     total_cost_usd: float
     duration_seconds: float
+    session_budget_exceeded: Optional[str] = None
 
 
 def _extract_pending_approval(state: RunState) -> Optional[PendingChatApproval]:
@@ -165,6 +188,11 @@ class ChatSession:
         max_cost_usd: float = DEFAULT_MAX_COST_USD,
         max_steps: int = DEFAULT_MAX_STEPS,
         max_wall_clock_seconds: float = DEFAULT_MAX_WALL_CLOCK_SECONDS,
+        session_max_cost_usd: Optional[float] = DEFAULT_SESSION_MAX_COST_USD,
+        session_max_turns: Optional[int] = DEFAULT_SESSION_MAX_TURNS,
+        session_max_wall_clock_seconds: Optional[
+            float
+        ] = DEFAULT_SESSION_MAX_WALL_CLOCK_SECONDS,
         event_log_path: Optional[Union[str, Path]] = None,
         time_fn: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -188,11 +216,17 @@ class ChatSession:
                 default — the default is a real prompt before every
                 patch, per the build sequence's own instruction.
             max_cost_usd, max_steps, max_wall_clock_seconds: Per-turn
-                budget ceilings (not a total across the whole session —
-                each turn gets a fresh allowance, since the framework's
-                own `AgentConfig` ceilings are inherently per-run).
-                `summary()`'s totals are what track the *session's*
-                cumulative cost/tokens.
+                budget ceilings — each turn gets a fresh allowance, since
+                the framework's own `AgentConfig` ceilings are inherently
+                per-run.
+            session_max_cost_usd, session_max_turns,
+                session_max_wall_clock_seconds: Session-wide ceilings on
+                top of the per-turn ones, checked against the session's
+                own cumulative totals before each new turn starts. `None`
+                disables that particular ceiling. Once any one is
+                reached, this and every later `send()` call returns
+                immediately with `status=RunStatus.BUDGET_EXCEEDED`
+                rather than starting another turn — see `send()`.
             event_log_path: JSONL file to record every turn's events to.
                 Omitted (the default) means the session is held in memory
                 only — recording is opt-in, not automatic.
@@ -230,6 +264,16 @@ class ChatSession:
         self._time_fn = time_fn
         self.started_at = time_fn()
 
+        self.session_budget_guard = BudgetGuard(
+            max_cost_usd=session_max_cost_usd,
+            max_steps=session_max_turns,
+            max_wall_clock_seconds=session_max_wall_clock_seconds,
+        )
+        # Sticky once set: a session that has hit a ceiling stays refused
+        # rather than being re-checked (and possibly passing again) on a
+        # later, cheaper turn.
+        self.session_budget_exceeded: Optional[BudgetExceededError] = None
+
     def send(
         self,
         user_message: str,
@@ -250,7 +294,30 @@ class ChatSession:
 
         Returns:
             This turn's final state, after resolving every pause it hit.
+            If a session-wide ceiling (cost, turns, or wall-clock) has
+            been reached — by this call or an earlier one — no turn is
+            attempted at all: the returned state has
+            `status=RunStatus.BUDGET_EXCEEDED` and `final_answer=None`,
+            reported plainly rather than silently ignored. See
+            `session_budget_exceeded` for the reason.
         """
+        if self.session_budget_exceeded is None:
+            try:
+                self.session_budget_guard.check(
+                    self.total_cost_usd,
+                    self.turn_count,
+                    self._time_fn() - self.started_at,
+                )
+            except BudgetExceededError as err:
+                self.session_budget_exceeded = err
+
+        if self.session_budget_exceeded is not None:
+            return RunState(
+                goal=user_message,
+                status=RunStatus.BUDGET_EXCEEDED,
+                run_id=f"turn-{self.turn_count + 1}-refused",
+            )
+
         self.turn_count += 1
         run_id = f"turn-{self.turn_count}"
         state = self.agent.run_turn(
@@ -310,4 +377,9 @@ class ChatSession:
             total_output_tokens=self.total_output_tokens,
             total_cost_usd=self.total_cost_usd,
             duration_seconds=self._time_fn() - self.started_at,
+            session_budget_exceeded=(
+                str(self.session_budget_exceeded)
+                if self.session_budget_exceeded is not None
+                else None
+            ),
         )
