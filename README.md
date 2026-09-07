@@ -117,9 +117,11 @@ given run configures a `ContextOptimizer`.
   one-run-at-a-time, reconstruct-from-events model — so a later turn can
   refer back to an earlier one. File edits still pause on the same
   approval gate fix mode uses (a real prompt before every `apply_patch` by
-  default, `--auto-approve` to skip it for the whole session), with
-  running token/cost totals after every turn, `/cost` on demand, and a
-  session summary (turns, files touched, tokens, cost, duration) on exit.
+  default, `--auto-approve` to skip it for the whole session), token-by-
+  token streaming of each answer by default (`--no-stream` to disable),
+  running token/cost totals after every turn, `/cost` on demand, session-
+  wide budget ceilings on top of the per-turn ones, and a session summary
+  (turns, files touched, tokens, cost, duration, any hit budget) on exit.
   → [`docs/chat-mode.md`](docs/chat-mode.md)
 
 ## Documentation
@@ -195,8 +197,12 @@ Known and deliberate, so you can judge whether this fits:
   request, missing credentials, a router refusal) is never retried, and
   once retries are exhausted the run still ends `FAILED` exactly as
   before. See [`docs/agent.md`](docs/agent.md).
-- **No streaming**, so a single call is bounded by the non-streaming
-  timeout.
+- **Streaming exists only on the direct Anthropic path** (`Agent`'s
+  `stream_callback`, on by default in `agent chat` via `--stream`).
+  `task`/`scan`/`fix` mode don't wire it in (no live UI to stream to), and
+  it silently does nothing once a router is configured — no
+  `ProviderAdapter` has a streaming counterpart to `.call()`. A
+  non-streaming call is still bounded by the non-streaming timeout.
 - **Approvals are in-memory.** `ApprovalManager` does not survive a
   restart; production wants a database or queue behind it.
 - **Budget ceilings bound new work, not work in flight.** A concurrent wave

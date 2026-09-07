@@ -134,6 +134,38 @@ whether the session ran zero turns or many. When a session-wide ceiling
 was hit, the summary also carries a `Budget: EXCEEDED — ...` line naming
 which one and its values at the breach.
 
+## Streaming
+
+`agent chat` prints each turn's answer as it arrives by default, rather
+than waiting for the whole response — the "assistant> " prefix appears
+on the first chunk of actual text, so a turn that streams nothing (a
+tool-only turn, a refusal, a session-budget refusal that never attempts a
+turn at all) never leaves a bare, unfinished prefix behind. `--no-stream`
+prints the full answer at once instead, exactly like every earlier
+version of chat mode did.
+
+At the library level, pass `stream_callback` to `ChatSession` — called
+with each text delta as it arrives:
+
+```python
+session = ChatSession("./myproject", client=client, stream_callback=lambda text: print(text, end=""))
+```
+
+This is `Agent`'s own `stream_callback` ([`agent.md`](agent.md#streaming-a-calls-text-as-it-arrives))
+passed straight through — omit it (the default at the library level,
+unlike the CLI) and a turn's answer arrives all at once when `send()`
+returns, exactly as before streaming existed. Either way `send()`'s
+returned `RunState` and `session.summary()`'s totals are identical —
+streaming only adds a side channel for a live UI, never changes what a
+turn actually did or what gets recorded.
+
+**Streaming only applies without `--router-settings`/`router=`.** No
+`ProviderAdapter` has a streaming counterpart to `.call()`, so a routed
+session always prints (or hands `stream_callback`) the full answer at
+once regardless of `--stream`/`--no-stream` — a silent, honest
+degradation rather than an error, since the end result (the same
+complete answer) is unaffected either way.
+
 ## Session-wide budget ceilings
 
 Each turn's own `max_cost_usd`/`max_steps`/`max_wall_clock_seconds` bound
@@ -168,6 +200,7 @@ exact guard rather than inventing session-specific wording.
 |---|---|---|
 | `--project-root` | `.` | Sandbox root for the file-editing/shell tools. |
 | `--auto-approve` | off | Skip the `apply_patch` prompt for the whole session. |
+| `--stream`/`--no-stream` | on | Print each turn's answer as it arrives instead of all at once. No effect with `--router-settings` — see [Streaming](#streaming). |
 | `--max-cost` | `2.0` | USD budget ceiling per turn. |
 | `--max-steps` | `30` | Reasoning/tool-call step ceiling per turn. |
 | `--max-wall-clock` | `600.0` | Wall-clock ceiling per turn, in seconds. |
@@ -191,6 +224,12 @@ exact guard rather than inventing session-specific wording.
 - **`--auto-approve` is a real escape hatch, not a safe default** — same
   trade-off as fix mode's `--yes`: it bypasses the human review this build
   step exists to provide, for the whole session, not just one call.
+- **Streaming silently does nothing with a router configured.** No
+  `ProviderAdapter` has a streaming counterpart, so `--stream` (on by
+  default) has no visible effect once `--router-settings` is also given —
+  the full answer still prints correctly, just all at once rather than
+  incrementally. Not an error, since nothing about the answer itself
+  changes; easy to miss if you expect streaming and routing to compose.
 - **History held in memory only, unless `--event-log` is given.** Nothing
   about a chat session is recorded to disk by default; closing the process
   loses the conversation.

@@ -124,6 +124,7 @@ class Agent:
         sleep_fn: Callable[[float], None] = time.sleep,
         llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES,
         llm_backoff_base_seconds: float = DEFAULT_LLM_BACKOFF_BASE_SECONDS,
+        stream_callback: Optional[Callable[[str], None]] = None,
     ) -> None:
         """Build an agent.
 
@@ -180,6 +181,16 @@ class Agent:
                 responses and has nothing transient to retry.
             llm_backoff_base_seconds: First backoff delay for a retried
                 model call; each further retry doubles it.
+            stream_callback: When set, called with each text delta as it
+                arrives, for a live-typing UI (`agentmeshai.chat_mode`'s
+                CLI is the intended caller). Applies only to the direct,
+                non-routed Anthropic path — a configured `router` or an
+                active `replay_from` never streams regardless of this
+                setting, since neither `ProviderAdapter.call` nor
+                `ReplayLog` has a streaming counterpart. Either way the
+                call still logs and returns the same normalized response
+                dict once it completes; nothing about logging, cost,
+                retry, or replay differs from a non-streaming call.
         """
         self.config = config
         self.registry = tool_registry
@@ -203,6 +214,7 @@ class Agent:
         self.router = router
         self.llm_max_retries = llm_max_retries
         self.llm_backoff_base_seconds = llm_backoff_base_seconds
+        self.stream_callback = stream_callback
 
         self._client = client
         self._time_fn = time_fn
@@ -625,11 +637,7 @@ class Agent:
             )
         else:
             response = self._call_with_retry(
-                lambda: normalize_anthropic_response(
-                    self.client.messages.create(**request)
-                ),
-                log,
-                state.run_id,
+                lambda: self._issue_direct_call(request), log, state.run_id
             )
 
         usage = response.get("usage") or {}
@@ -692,6 +700,23 @@ class Agent:
         raise AssertionError(  # pragma: no cover - loop always returns or raises
             "unreachable: _call_with_retry's loop must return or raise"
         )
+
+    def _issue_direct_call(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Issue one call via the direct (non-routed) Anthropic client.
+
+        Streams token-by-token through :attr:`stream_callback` when one is
+        configured; otherwise issues a plain, non-streaming call exactly
+        as before streaming existed. Either way this returns the same
+        normalized response dict — nothing downstream (logging, cost,
+        retry, replay) can tell a streamed call from a non-streaming one.
+        """
+        if self.stream_callback is None:
+            return normalize_anthropic_response(self.client.messages.create(**request))
+
+        with self.client.messages.stream(**request) as stream:
+            for text in stream.text_stream:
+                self.stream_callback(text)
+            return normalize_anthropic_response(stream.get_final_message())
 
     # -- tools -------------------------------------------------------------
 

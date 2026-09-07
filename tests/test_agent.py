@@ -97,6 +97,14 @@ class FakeMessages:
     def create(self, **kwargs: Any) -> FakeResponse:
         validate_request(kwargs)
         self.calls.append(kwargs)
+        return self._next(kwargs)
+
+    def stream(self, **kwargs: Any) -> "FakeMessageStream":
+        validate_request(kwargs)
+        self.calls.append(kwargs)
+        return FakeMessageStream(self._next(kwargs))
+
+    def _next(self, kwargs: dict[str, Any]) -> FakeResponse:
         if not self._responses:
             raise AssertionError(
                 "The agent made more model calls than the test canned."
@@ -108,6 +116,42 @@ class FakeMessages:
             # network round trip.
             raise next_item
         return next_item
+
+
+class FakeMessageStream:
+    """Stands in for the SDK's `MessageStreamManager`.
+
+    Splits each text block's text into two chunks so a test can tell
+    "the callback saw incremental deltas" apart from "the callback saw
+    the whole answer in one shot" — the real SDK's own chunk boundaries
+    are arbitrary, so nothing downstream should depend on exactly where
+    a chunk splits.
+    """
+
+    def __init__(self, response: FakeResponse) -> None:
+        self._response = response
+
+    def __enter__(self) -> "FakeMessageStream":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        return None
+
+    @property
+    def text_stream(self):
+        for block in self._response.content:
+            if getattr(block, "type", None) != "text":
+                continue
+            text = block.text
+            midpoint = len(text) // 2
+            if midpoint:
+                yield text[:midpoint]
+                yield text[midpoint:]
+            elif text:
+                yield text
+
+    def get_final_message(self) -> FakeResponse:
+        return self._response
 
 
 class FakeClient:
@@ -1452,3 +1496,151 @@ def test_replay_never_retries(tmp_path) -> None:
 
     assert replayed.status is original.status is RunStatus.COMPLETE
     assert EventType.LLM_CALL_RETRY not in event_types(replayed)
+
+
+# ---------------------------------------------------------------------------
+# Streaming
+# ---------------------------------------------------------------------------
+
+
+def test_stream_callback_receives_incremental_text() -> None:
+    chunks: list[str] = []
+    client = FakeClient([FakeResponse([text_block("The answer is 42.")], "end_turn")])
+    agent = Agent(
+        make_config(), make_registry(), client=client, stream_callback=chunks.append
+    )
+
+    state = agent.run("What is the answer?")
+
+    assert state.status is RunStatus.COMPLETE
+    assert state.final_answer == "The answer is 42."
+    assert len(chunks) > 1  # delivered as more than one piece
+    assert "".join(chunks) == "The answer is 42."
+
+
+def test_streamed_response_is_logged_and_priced_like_a_non_streamed_one() -> None:
+    chunks: list[str] = []
+    streamed_client = FakeClient(
+        [
+            FakeResponse(
+                [text_block("done")], "end_turn", input_tokens=1000, output_tokens=100
+            )
+        ]
+    )
+    streamed_agent = Agent(
+        make_config(),
+        make_registry(),
+        client=streamed_client,
+        stream_callback=chunks.append,
+    )
+    plain_client = FakeClient(
+        [
+            FakeResponse(
+                [text_block("done")], "end_turn", input_tokens=1000, output_tokens=100
+            )
+        ]
+    )
+    plain_agent = Agent(make_config(), make_registry(), client=plain_client)
+
+    streamed_state = streamed_agent.run("goal", run_id="r")
+    plain_state = plain_agent.run("goal", run_id="r")
+
+    assert event_types(streamed_state) == event_types(plain_state)
+    assert streamed_state.total_cost_usd == pytest.approx(plain_state.total_cost_usd)
+    assert streamed_state.final_answer == plain_state.final_answer == "done"
+
+
+def test_no_stream_callback_never_touches_the_streaming_path() -> None:
+    """The default (no callback) uses plain `.create()`, exactly as before."""
+
+    class PoisonMessages(FakeMessages):
+        def stream(self, **kwargs):
+            raise AssertionError("must not stream when no stream_callback is set")
+
+    client = FakeClient([FakeResponse([text_block("done")], "end_turn")])
+    client.messages = PoisonMessages([FakeResponse([text_block("done")], "end_turn")])
+    agent = Agent(make_config(), make_registry(), client=client)
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+
+
+def test_streaming_call_still_retries_a_transient_error() -> None:
+    chunks: list[str] = []
+    sleeps: list[float] = []
+    client = FakeClient(
+        [
+            _status_error(anthropic.RateLimitError, 429),
+            FakeResponse([text_block("recovered")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(),
+        make_registry(),
+        client=client,
+        stream_callback=chunks.append,
+        sleep_fn=sleeps.append,
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+    assert state.final_answer == "recovered"
+    assert sleeps == [0.5]
+    assert "".join(chunks) == "recovered"
+
+
+def test_stream_callback_is_never_invoked_with_a_router_configured() -> None:
+    """Streaming is only wired for the direct path; the router adapter
+    interface has no streaming counterpart, so it never fires with one."""
+    from agentmeshai.router import ModelRouter, ProviderSettings, RouterSettings
+
+    chunks: list[str] = []
+    adapter_calls: list[dict] = []
+
+    class FakeAdapter:
+        def call(self, **kwargs):
+            adapter_calls.append(kwargs)
+            return {
+                "content": [{"type": "text", "text": "routed answer"}],
+                "stop_reason": "end_turn",
+                "stop_details": None,
+                "model": "claude-sonnet-5",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            }
+
+    router = ModelRouter(
+        RouterSettings(
+            default_model="claude-sonnet-5",
+            providers={"anthropic": ProviderSettings(name="anthropic")},
+        ),
+        adapter_factories={"anthropic": lambda p: FakeAdapter()},
+    )
+    agent = Agent(
+        make_config(),
+        make_registry(),
+        client=FakeClient([]),
+        router=router,
+        stream_callback=chunks.append,
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+    assert state.final_answer == "routed answer"
+    assert chunks == []  # the callback was configured but never invoked
+    assert len(adapter_calls) == 1
+
+
+def test_stream_callback_is_never_invoked_during_replay(tmp_path) -> None:
+    path, original = recorded_run(tmp_path)
+    chunks: list[str] = []
+
+    agent = Agent(
+        make_config(), make_registry(), client=FakeClient([]), stream_callback=chunks.append
+    )
+    replayed = agent.run("find agents", replay_from=path)
+
+    assert replayed.status is original.status is RunStatus.COMPLETE
+    assert chunks == []

@@ -195,6 +195,7 @@ class ChatSession:
         ] = DEFAULT_SESSION_MAX_WALL_CLOCK_SECONDS,
         event_log_path: Optional[Union[str, Path]] = None,
         time_fn: Callable[[], float] = time.monotonic,
+        stream_callback: Optional[Callable[[str], None]] = None,
     ) -> None:
         """Start a session.
 
@@ -232,6 +233,13 @@ class ChatSession:
                 only — recording is opt-in, not automatic.
             time_fn: Clock used for `summary().duration_seconds`,
                 injectable for tests.
+            stream_callback: When set, called with each text delta as a
+                turn's answer arrives, for a live-typing UI (`agent chat`'s
+                CLI is the intended caller, via its `--stream` flag).
+                Omitted (the default) means a turn's text arrives all at
+                once when `send()` returns, exactly as before streaming
+                existed. Only applies without `router` configured — see
+                `Agent`'s own `stream_callback` for why.
         """
         registry = ToolRegistry()
         register_default_tools(registry, project_root)
@@ -252,6 +260,7 @@ class ChatSession:
             client=client,
             router=router,
             context_optimizer=context_optimizer,
+            stream_callback=stream_callback,
         )
         self.messages: list[dict[str, Any]] = []
         self.log = EventLog(path=event_log_path, run_id="chat-session")

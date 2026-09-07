@@ -35,6 +35,7 @@ agent = Agent(
     approval_manager=None,       # shared ApprovalManager, if you have one
     llm_max_retries=2,           # DEFAULT_LLM_MAX_RETRIES — see below
     llm_backoff_base_seconds=0.5,  # DEFAULT_LLM_BACKOFF_BASE_SECONDS
+    stream_callback=None,        # set to print/consume text as it arrives — see below
 )
 ```
 
@@ -75,6 +76,34 @@ as `AGENT_ERROR` → `FAILED`, never silently swallowed.
 Replay never retries — a replayed run serves recorded responses via
 `ReplayLog`, and there is nothing transient about reading a JSONL file to
 retry in the first place.
+
+### Streaming a call's text as it arrives
+
+Setting `stream_callback` makes the direct (non-routed) Anthropic path
+issue each call via `client.messages.stream(...)` instead of `.create()`,
+calling `stream_callback` with every text delta as it arrives and only
+returning once the stream completes:
+
+```python
+agent = Agent(config, registry, client=client, stream_callback=print_without_newline)
+state = agent.run("explain this function")
+# print_without_newline was called once per chunk while the model was
+# still generating; state.final_answer is the same complete string
+# either way.
+```
+
+The response `Agent` logs, prices, retries, and hands to the next
+iteration is identical to a non-streaming call's — streaming only adds an
+incremental side-channel for a live UI, never changes what gets recorded
+or replayed. `_call_with_retry` wraps the streaming call exactly like a
+non-streaming one, so a rate limit or connection error mid-stream is
+retried the same way.
+
+Two things never stream, regardless of `stream_callback`: a call made
+through a configured `router` (no `ProviderAdapter` has a streaming
+counterpart to `.call()`) and a replayed call (`ReplayLog` serves a
+complete recorded response, not a token stream) — both still return the
+same normalized response, just without ever invoking the callback.
 
 ## `run()`
 

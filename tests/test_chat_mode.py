@@ -262,6 +262,77 @@ def test_chat_session_handles_multiple_pauses_in_one_turn(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Streaming
+# ---------------------------------------------------------------------------
+
+
+def test_chat_session_stream_callback_receives_incremental_text(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient([FakeResponse([text_block("hello there")], "end_turn")])
+    chunks: list[str] = []
+    session = ChatSession(project, client=client, stream_callback=chunks.append)
+
+    state = session.send("hi")
+
+    assert state.status is RunStatus.COMPLETE
+    assert state.final_answer == "hello there"
+    assert len(chunks) > 1
+    assert "".join(chunks) == "hello there"
+
+
+def test_chat_session_without_stream_callback_streams_nothing(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient([FakeResponse([text_block("hello there")], "end_turn")])
+    session = ChatSession(project, client=client)  # stream_callback omitted
+
+    state = session.send("hi")
+
+    assert state.status is RunStatus.COMPLETE
+    assert state.final_answer == "hello there"
+
+
+def test_cli_chat_repl_streams_the_answer_by_default(tmp_path, monkeypatch, capsys) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient([FakeResponse([text_block("streamed answer")], "end_turn")])
+
+    def fake_chat_session(project_root, **kwargs):
+        return ChatSession(project_root, client=client, **{k: v for k, v in kwargs.items() if k != "client"})
+
+    monkeypatch.setattr("agentmeshai.cli.ChatSession", fake_chat_session)
+    inputs = iter(["hello", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project), "--auto-approve"])
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "assistant> streamed answer" in out
+
+
+def test_cli_chat_repl_no_stream_prints_the_full_answer_at_once(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient([FakeResponse([text_block("full answer")], "end_turn")])
+
+    def fake_chat_session(project_root, **kwargs):
+        assert kwargs.get("stream_callback") is None  # --no-stream reaches ChatSession
+        return ChatSession(project_root, client=client, **{k: v for k, v in kwargs.items() if k != "client"})
+
+    monkeypatch.setattr("agentmeshai.cli.ChatSession", fake_chat_session)
+    inputs = iter(["hello", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(
+        ["chat", "--project-root", str(project), "--auto-approve", "--no-stream"]
+    )
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "assistant> full answer" in out
+
+
+# ---------------------------------------------------------------------------
 # Session-wide budget ceilings
 # ---------------------------------------------------------------------------
 

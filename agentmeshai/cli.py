@@ -530,6 +530,24 @@ def _add_chat_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         "prompt before every patch.",
     )
     parser.add_argument(
+        "--stream",
+        dest="stream",
+        action="store_true",
+        default=True,
+        help="Print the assistant's answer as it arrives, token by token "
+        "(default: on). Only takes effect without --router-settings — "
+        "the router's adapters have no streaming counterpart, so a "
+        "routed session always prints the full answer at once regardless "
+        "of this flag.",
+    )
+    parser.add_argument(
+        "--no-stream",
+        dest="stream",
+        action="store_false",
+        help="Print each turn's full answer at once, instead of "
+        "streaming it.",
+    )
+    parser.add_argument(
         "--max-cost",
         type=float,
         default=None,
@@ -644,6 +662,18 @@ def _run_chat(args: argparse.Namespace) -> int:
             args.session_max_wall_clock
         )
 
+    # The prefix prints lazily, on the first chunk actually streamed --
+    # so a turn that streams no text (a pure tool-call error, a refusal)
+    # or never even starts (a session-budget refusal) never leaves a bare
+    # "assistant> " with nothing after it.
+    stream_state = {"started": False}
+
+    def _print_stream_chunk(text: str) -> None:
+        if not stream_state["started"]:
+            print("\nassistant> ", end="", flush=True)
+            stream_state["started"] = True
+        print(text, end="", flush=True)
+
     session = ChatSession(
         args.project_root,
         router=_router_from_args(args),
@@ -651,6 +681,7 @@ def _run_chat(args: argparse.Namespace) -> int:
         model=args.model,
         auto_approve=args.auto_approve,
         event_log_path=args.event_log,
+        stream_callback=_print_stream_chunk if args.stream else None,
         **budget_kwargs,
     )
     approve_fn = (lambda pending: True) if args.auto_approve else _interactive_chat_approve
@@ -671,6 +702,7 @@ def _run_chat(args: argparse.Namespace) -> int:
             print(_format_running_totals(session.summary()))
             continue
 
+        stream_state["started"] = False
         state = session.send(user_input, approve_fn=approve_fn)
         if session.session_budget_exceeded is not None:
             # A session-wide ceiling was reached, by this turn or an
@@ -679,7 +711,9 @@ def _run_chat(args: argparse.Namespace) -> int:
             # further message off the same refusal.
             print(f"\n[BUDGET_EXCEEDED] {session.session_budget_exceeded}")
             break
-        if state.final_answer:
+        if stream_state["started"]:
+            print()  # close the line streamed chunks were printed onto
+        elif state.final_answer:
             print(f"\nassistant> {state.final_answer}")
         elif state.status.value != "COMPLETE":
             print(f"\n[{state.status.value}] This turn did not complete normally.")
