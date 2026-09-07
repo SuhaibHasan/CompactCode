@@ -413,8 +413,14 @@ class MCPToolset:
         settings: The servers this toolset connects to.
         gated_tool_names: Registered tool names (``mcp__<server>__<tool>``)
             from every server *not* marked `trusted` — merge this into
-            `AgentConfig.requires_approval_for`. Populated by :meth:`register`,
-            empty before it's called.
+            `AgentConfig.requires_approval_for`. Populated by
+            :meth:`connect`, empty before it's called. Computed once
+            there (not in :meth:`register`) precisely so it doesn't
+            depend on — or grow with — how many times :meth:`register` is
+            called: a caller registering the same toolset onto several
+            different registries (fix mode's `run_fix`, one fresh registry
+            per finding, reusing one connected toolset across all of
+            them) gets the same, correct list every time.
     """
 
     def __init__(
@@ -456,6 +462,10 @@ class MCPToolset:
                 )
                 connection.connect()
                 self._connections[name] = connection
+                if not server_settings.trusted:
+                    self.gated_tool_names.extend(
+                        f"mcp__{name}__{tool.name}" for tool in connection.tools
+                    )
         except Exception:
             self.close()
             raise
@@ -466,8 +476,9 @@ class MCPToolset:
         Each tool is registered as ``mcp__<server_name>__<tool_name>`` —
         namespaced so two servers can never collide with each other, and
         visibly distinct from this framework's own tools in logs and in
-        an approval prompt. :attr:`gated_tool_names` is populated as a
-        side effect.
+        an approval prompt. Safe to call more than once, against
+        different registries — it never mutates :attr:`gated_tool_names`
+        (that's computed once, by :meth:`connect`).
 
         Args:
             registry: Registry to register into.
@@ -478,7 +489,6 @@ class MCPToolset:
                 silently shadowing one or the other.
         """
         for server_name, connection in self._connections.items():
-            server_settings = self.settings.servers[server_name]
             for tool in connection.tools:
                 registered_name = f"mcp__{server_name}__{tool.name}"
                 input_schema = tool.inputSchema or {}
@@ -495,8 +505,6 @@ class MCPToolset:
                     _make_tool_caller(connection, tool.name),
                     replace=replace,
                 )
-                if not server_settings.trusted:
-                    self.gated_tool_names.append(registered_name)
 
     def close(self) -> None:
         """Close every connection. Safe to call more than once."""

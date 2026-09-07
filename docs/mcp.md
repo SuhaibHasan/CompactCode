@@ -9,13 +9,10 @@ tools. Nothing about the [agent loop](agent.md), executor, cache,
 to change to add them; an MCP tool's result is logged, cached, gated, and
 replayed exactly like `read_file`'s or `run_command`'s.
 
-**Wired into `compy chat` only, for now.** Task mode has no
-approval-resolution loop at all (it would simply hang forever on a gated
-MCP call), and fix mode's approval display is hard-wired around an
-`apply_patch` diff specifically. Chat mode already has a human watching
-in real time and a working resolution loop, so it's the first — and so
-far only — home for this. Extending to `compy do`/`compy fix` is real,
-undone follow-up work, not a design limitation of the client itself.
+**Wired into `compy do`, `compy fix`, and `compy chat`.** Not `compy
+scan`: its nodes are deliberately read-only *by construction* (only
+`read_file`/`glob_files`/`search_text` are ever registered), and an
+arbitrary MCP tool would break that invariant outright.
 
 ## Installing
 
@@ -52,10 +49,12 @@ its stdin/stdout, not a remote HTTP/SSE endpoint.
 ## Usage
 
 ```bash
+compy do "check the API docs, then add a client" --mcp-config mcp_settings.example.json --yes
+compy fix F3 --mcp-config mcp_settings.example.json
 compy chat --project-root ./myproject --mcp-config mcp_settings.example.json
 ```
 
-At the library level:
+At the library level, the same toolset works with any of the three:
 
 ```python
 from agentmeshai.chat_mode import ChatSession
@@ -66,17 +65,22 @@ toolset = MCPToolset(settings)
 toolset.connect()  # spawns every configured server now, fails loud if one can't start
 
 session = ChatSession("./myproject", mcp_toolset=toolset)
+# or: run_task(..., mcp_toolset=toolset, mcp_auto_approve=...)
+# or: run_fix(..., mcp_toolset=toolset, approve_fn=...) / fix_finding(..., mcp_toolset=toolset, ...)
 ...
-toolset.close()  # the caller owns this -- ChatSession does not close it
+toolset.close()  # the caller owns this -- no mode closes it for you at the library level
 ```
 
-`ChatSession` (and the CLI) do not own a toolset's lifecycle: the caller
-builds and `connect()`s it, passes it in, and is responsible for
-`close()`-ing it once done — the same shape `router=`/`context_optimizer=`
-already have, except those hold no live resources and an `MCPToolset`
-does (one subprocess per server). `compy chat --mcp-config ...` handles
-this for you, closing it in a `finally` regardless of how the session
-ends.
+None of `run_task`/`fix_finding`/`run_fix`/`ChatSession` own a toolset's
+lifecycle: the caller builds and `connect()`s it, passes it in, and is
+responsible for `close()`-ing it once done — the same shape
+`router=`/`context_optimizer=` already have, except those hold no live
+resources and an `MCPToolset` does (one subprocess per server). Each CLI
+subcommand handles this for you, closing it in a `finally` regardless of
+how the run ends. `run_fix` reuses one connected toolset across every
+finding it processes (each still gets its own fresh `ToolRegistry` —
+`MCPToolset.register` is safe to call once per finding this way) rather
+than reconnecting a server once per finding.
 
 ## Every tool from a server is namespaced
 
@@ -92,22 +96,44 @@ own tools.
 
 **Every tool from a server not marked `trusted` is approval-gated by
 default**, merged into `AgentConfig.requires_approval_for` — independent
-of `--auto-approve`, which only ever concerns `apply_patch`. An external
+of each mode's own file-edit autonomy flag (chat's `--auto-approve`,
+fix's `--yes`), which only ever concerns `apply_patch`. An external
 server neither this framework nor its author vetted is a different trust
 decision than "auto-approve my own file edits," and the two are kept
-separate on purpose: `--auto-approve --mcp-config ...` still prompts for
+separate on purpose: `--auto-approve`/`--yes` together with
+`--mcp-config ...` still prompts (or, in task mode, still denies) for
 every untrusted MCP tool call. Mark a server `"trusted": true` only once
 you've actually reviewed what it does — then its tools run without a
 prompt, same as any other autonomous tool call.
 
-A paused MCP tool call goes through the same
-`PendingChatApproval`/`approve_fn` mechanism `apply_patch` pauses already
-use ([`chat-mode.md`](chat-mode.md)) — generalized for this: `tool_name`
-and `params` are always populated (for any gated tool), while `path`/
-`diff` are convenience properties over `params` that only make sense for
-`apply_patch` specifically. The CLI's interactive prompt shows the real
-diff for `apply_patch` and a generic tool name + JSON arguments dump for
-anything else.
+How a gated call actually gets resolved differs by mode, since each has a
+different answer to "who's watching":
+
+- **`compy chat`** — a human is watching in real time. A paused call goes
+  through the same `PendingChatApproval`/`approve_fn` mechanism
+  `apply_patch` pauses already use ([`chat-mode.md`](chat-mode.md)) —
+  generalized for this: `tool_name` and `params` are always populated
+  (for any gated tool), while `path`/`diff` are convenience properties
+  over `params` that only make sense for `apply_patch` specifically. The
+  CLI's interactive prompt shows the real diff for `apply_patch` and a
+  generic tool name + JSON arguments dump for anything else.
+- **`compy fix`** — same generalized `PendingPatch`/`approve_fn`
+  mechanism ([`fix-mode.md`](fix-mode.md)), with the same one-approval-
+  per-finding limit as always: if a model checks an untrusted MCP tool
+  *and* proposes a patch in the same finding, only the first pause gets
+  resolved via `approve_fn` — the second is reported `failed`, exactly
+  as a second `apply_patch` proposal already was before MCP tools
+  existed. Reaching `COMPLETE` after approving a non-`apply_patch` call
+  is reported `failed` too (`"...never actually proposed a patch..."`),
+  never mistaken for a successful fix — `apply_patch` is unconditionally
+  gated regardless of what else is, so if it had actually been called,
+  it would have paused again instead of completing.
+- **`compy do`** — nobody is watching an unattended run. There's no
+  `approve_fn` here at all; `run_task` resolves any pause itself using
+  `mcp_auto_approve` (`--yes`) as a blanket per-run policy — approve
+  every gated call, or (the default) deny every one, feeding the denial
+  back to the model exactly like a human's "no" would, rather than
+  leaving the run stuck at `WAITING_APPROVAL` forever.
 
 ## Replay, unmodified
 
@@ -134,11 +160,15 @@ change anywhere else in the agent loop.
 
 - **stdio only.** No HTTP/SSE/streamable-HTTP transport support yet — a
   remote MCP server isn't reachable through this client.
-- **Task mode and fix mode don't wire this in at all** — see the note at
-  the top. Scan mode won't either: its nodes are deliberately read-only
-  *by construction* (only `read_file`/`glob_files`/`search_text` are ever
-  registered), and an arbitrary MCP tool would break that invariant
-  outright.
+- **`compy scan` doesn't wire this in at all** — see the note at the top;
+  its nodes are deliberately read-only *by construction*, and an
+  arbitrary MCP tool would break that invariant outright.
+- **Task mode's resolution policy is blanket, not per-tool.**
+  `mcp_auto_approve`/`--yes` approves (or, off, denies) *every* gated
+  call an unattended run makes — there's no way to trust one server's
+  tools but not another's for a single `agent do` invocation short of
+  marking the server itself `trusted` in the config (a standing decision,
+  not a per-run one).
 - **A non-text, non-structured content block becomes a placeholder
   string**, not real content — `[image content omitted — not rendered as
   text]` and similar. This framework's tool results are text (or

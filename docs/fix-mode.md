@@ -18,15 +18,21 @@ exactly as designed.
    description and suggested fix.
 3. The run pauses the moment the model proposes a patch
    (`RunStatus.WAITING_APPROVAL`) — before it is ever applied.
-4. `fix_finding` reads the pending patch's diff, path, and the model's
-   own co-occurring reasoning text straight off the paused run's event
-   log, and calls `approve_fn(finding, PendingPatch)`.
-5. `Agent.resume(state, approved=...)` — on approval, the patch is
-   applied for real and the model can continue (typically running tests
-   with `run_command`); on rejection, the framework feeds back a denial
-   and nothing is modified. Exactly one approval decision per finding —
-   if the model somehow proposes a second patch after the first
-   decision, that's reported as `failed`, not another prompt.
+4. `fix_finding` reads the pending call's tool name, arguments, and the
+   model's own co-occurring reasoning text straight off the paused run's
+   event log, and calls `approve_fn(finding, PendingPatch)`. Almost
+   always `apply_patch` — `PendingPatch.path`/`.diff` are convenience
+   properties for that case — but can be an MCP tool's call instead if
+   one is configured (see [`mcp.md`](mcp.md)); `approve_fn` can check
+   `pending.tool_name` to tell the two apart.
+5. `Agent.resume(state, approved=...)` — on approval, the call runs for
+   real (an `apply_patch` applies, and the model can continue, typically
+   running tests with `run_command`); on rejection, the framework feeds
+   back a denial and nothing runs. Exactly one approval decision per
+   finding, whatever it turns out to gate — if the model proposes a
+   *second* gated call after the first decision (a second patch, or an
+   MCP tool call after an already-resolved one), that's reported as
+   `failed`, not another prompt.
 
 ## Usage
 
@@ -53,9 +59,10 @@ Fixed: 1, Skipped: 0, Failed: 0
 [FIXED] F3: Applied the fix and confirmed tests still pass.
 ```
 
-`--yes` auto-approves every patch without prompting — an escape hatch
-for scripting, off by default since it defeats the point of the approval
-gate; use it deliberately, not as a habit.
+`--yes` auto-approves every `apply_patch` call without prompting — an
+escape hatch for scripting, off by default since it defeats the point of
+the approval gate; use it deliberately, not as a habit. It does not also
+approve an untrusted MCP server's tools — see [MCP tools](#mcp-tools).
 
 ## Outcomes
 
@@ -64,14 +71,16 @@ run's own events — never just the model's self-report:
 
 - **`fixed`** — approved, the patch applied cleanly (no error from
   `apply_patch`), and no `run_command` issued afterward returned a
-  nonzero exit code.
+  nonzero exit code. Only ever reached when the gated call fix mode
+  resolved actually was `apply_patch`.
 - **`skipped`** — rejected. Nothing was modified; the framework's
   approval gate guarantees this (a denied call is never executed).
 - **`failed`** — covers every other case: a patch conflict (`apply_patch`
   itself erred — stale hash, bad hunk), a test that failed after the fix
-  was applied, the model never proposing a patch at all, or the run
-  ending some other way (a second approval request, a budget ceiling, an
-  ordinary failure).
+  was applied, the model never proposing a patch at all, an approved
+  non-`apply_patch` call (an MCP tool, say) after which the model never
+  actually proposed a patch, or the run ending some other way (a second
+  gated call, a budget ceiling, an ordinary failure).
 
 ## Flags
 
@@ -82,10 +91,21 @@ run's own events — never just the model's self-report:
 | `--file PATH` | — | With `--all`, restrict to one file's findings. |
 | `--findings-json PATH` | `findings.json` | Where to read findings from. |
 | `--project-root` | `.` | Sandbox root for the file-editing/shell tools. |
-| `--yes` | off | Auto-approve every patch — see above. |
+| `--yes` | off | Auto-approve every `apply_patch` call — see above. |
 | `--max-cost`, `--max-steps`, `--max-wall-clock` | `1.0` / `10` / `180` | Per-finding budget ceilings (not a total across all findings). |
+| `--mcp-config PATH` | off | Connects one or more MCP servers' tools in, shared across every finding. See [MCP tools](#mcp-tools) below and [`mcp.md`](mcp.md). |
 | `--confine-command-paths` | off | Refuse a `run_command` call whose arguments (including the command name) resolve outside `--project-root`. See [`task-mode.md`](task-mode.md#flags). |
 | `--model`, `--router-settings`, `--optimize`/`--no-optimize`, `--event-log`, `--metrics` | same as `compy do` | See [`task-mode.md`](task-mode.md) — identical semantics, shared flag-building code. |
+
+## MCP tools
+
+`--mcp-config` connects external MCP servers' tools in, registered
+alongside `apply_patch` on every finding's own registry — one connected
+toolset shared across every finding `--all`/multiple ids process, rather
+than reconnecting a server per finding. Every tool from a server not
+marked `trusted` is gated, same as `apply_patch`, and subject to the same
+one-approval-per-finding limit (see [The flow, per finding](#the-flow-per-finding)
+above). See [`mcp.md`](mcp.md) for the full picture.
 
 ## Known limitations
 
@@ -99,7 +119,10 @@ run's own events — never just the model's self-report:
   scripting/CI, and bypasses the entire point of this build step (human
   review of the exact diff before it applies). Nothing in fix mode stops
   you from using it on every finding; that's a deliberate choice you
-  make, not one this tool nudges you toward.
+  make, not one this tool nudges you toward. It only ever concerns
+  `apply_patch`, though — it does not also open the gate for an
+  untrusted MCP server's tools, a separate trust decision controlled by
+  that server's own `trusted` setting.
 - **Findings are processed sequentially, one independent `Agent` run at
   a time** — no task graph here (unlike scan mode), since applying
   patches to possibly-overlapping files concurrently would be its own

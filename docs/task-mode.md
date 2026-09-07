@@ -46,10 +46,22 @@ printed as if the task succeeded.
 | `--max-steps` | `30` | Hard ceiling on reasoning/tool-call steps. |
 | `--max-wall-clock` | `600` (seconds) | Hard ceiling on wall-clock run time. |
 | `--confine-command-paths` | off | Refuse a `run_command` call whose arguments (including the command name) resolve outside `--project-root`. Heuristic, not real filesystem mediation — see [`tools.md`](tools.md#run_commandcmd-timeoutnone). |
+| `--mcp-config PATH` | off | Connects one or more MCP servers' tools in. See [MCP tools](#mcp-tools) below and [`mcp.md`](mcp.md). |
+| `--yes` | off | Auto-approve every gated call this run makes (from an untrusted MCP server — the only thing task mode ever gates). Off by default: with no human to ask, a gated call is denied and the model is told why, rather than left unresolved. |
 | `--router-settings PATH` | off | Enables `ModelRouter` from a settings file (see [`router.md`](router.md)). |
 | `--optimize` / `--no-optimize` | on | Toggles `ContextOptimizer`. On by default *for this CLI specifically* — a product-level default, not a change to the framework's own neutrality (`Agent(context_optimizer=...)` still defaults to `None`/off). |
 | `--event-log PATH` | off | Records the run for later replay. |
 | `--metrics PATH` | off | Shared JSONL metrics file for both compression and routing decisions. |
+
+## MCP tools
+
+`--mcp-config` connects external MCP servers' tools in, same as the
+other modes ([`mcp.md`](mcp.md)). Task mode is unattended — nothing here
+waits for a human to resolve a pause — so an untrusted server's gated
+call is resolved by policy instead: `--yes` approves every one; without
+it (the default), every one is denied and the model is told why, exactly
+like a human's "no" would be, rather than the run being left stuck at
+`WAITING_APPROVAL` with nobody to answer it.
 
 ## Budget behavior
 
@@ -77,7 +89,3 @@ Reused directly by anything that wants task mode without the CLI layer —
 `agentmeshai.cli.format_summary` is a thin renderer over exactly this
 dataclass.
 
-## What's not here yet
-
-Only `do` exists so far. `scan`, `fix`, and `chat` (later build-sequence
-steps) will be additional subcommands under the same `agent` entry point.

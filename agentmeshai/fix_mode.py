@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional, Union
 
 from .agent import Agent
 from .context_compression import ContextOptimizer
+from .mcp_integration import MCPToolset
 from .models import AgentConfig, Event, EventType, RunState, RunStatus
 from .registry import ToolRegistry
 from .router import ModelRouter
@@ -65,25 +66,41 @@ SYSTEM_PROMPT = (
 
 @dataclass
 class PendingPatch:
-    """The proposed fix a run paused on, shown to a human before it applies.
+    """The gated call a run paused on, shown to a human before it applies.
+
+    Almost always ``apply_patch`` — fix mode's whole reason for
+    existing — but can be an untrusted MCP server's tool instead, if one
+    is configured (see ``mcp_toolset``): the model might reasonably want
+    to check something elsewhere before proposing its one patch. ``path``/
+    ``diff`` are convenience properties over ``params`` for the
+    ``apply_patch`` case specifically; an ``approve_fn`` handling another
+    tool should branch on ``tool_name`` and read ``params`` directly.
 
     Attributes:
         tool_use_id: Anthropic content-block id of the gated call — used
             internally to find its outcome after resuming, not generally
             needed by an ``approve_fn``.
-        tool_name: Name of the gated tool (expected to always be
-            ``"apply_patch"`` in fix mode).
-        path: File the patch would modify.
-        diff: The proposed unified-diff patch body.
+        tool_name: Name of the gated tool — ``"apply_patch"``, or an MCP
+            tool's registered name (``mcp__<server>__<tool>``).
+        params: The call's raw arguments, whatever shape that tool takes.
         reasoning: The model's own text alongside the gated call, if it
             included any — empty when it didn't, despite being asked to.
     """
 
     tool_use_id: str
     tool_name: str
-    path: str
-    diff: str
+    params: dict[str, Any]
     reasoning: str
+
+    @property
+    def path(self) -> str:
+        """``params["path"]`` — meaningful for ``apply_patch`` specifically."""
+        return self.params.get("path", "")
+
+    @property
+    def diff(self) -> str:
+        """``params["diff"]`` — meaningful for ``apply_patch`` specifically."""
+        return self.params.get("diff", "")
 
 
 @dataclass
@@ -173,16 +190,28 @@ def _extract_pending_patch(state: RunState) -> Optional[PendingPatch]:
     return PendingPatch(
         tool_use_id=tool_use_id,
         tool_name=approval.payload.get("tool_name", ""),
-        path=params.get("path", ""),
-        diff=params.get("diff", ""),
+        params=params,
         reasoning=reasoning,
     )
 
 
 def _classify_outcome(
-    resumed: RunState, approved: bool, gated_tool_use_id: str
+    resumed: RunState, approved: bool, pending: PendingPatch
 ) -> tuple[str, str]:
-    """Turn a resumed run's events into an outcome + human-readable detail."""
+    """Turn a resumed run's events into an outcome + human-readable detail.
+
+    ``pending`` is the call fix mode paused on and just resolved — almost
+    always ``apply_patch``, but can be an MCP tool's call instead if one
+    was gated too. Only the ``apply_patch`` case can ever be classified
+    ``"fixed"``: ``apply_patch`` is unconditionally gated regardless of
+    what else is, so reaching ``COMPLETE`` after resolving a *different*
+    gated call means apply_patch was never actually proposed in this run
+    (it would have paused again, caught below, if it had been) — a real
+    distinction now that gating isn't apply_patch-only, reported plainly
+    rather than mistaken for a successful fix. The post-fix test-failure
+    check is skipped for the same reason: there is no fix yet to have
+    broken anything.
+    """
     if not approved:
         return "skipped", "Rejected — no changes were made."
 
@@ -191,39 +220,46 @@ def _classify_outcome(
         e.payload.get("tool_use_id"): e for e in events if e.type is EventType.TOOL_RESULT
     }
 
-    patch_result = results_by_tool_use_id.get(gated_tool_use_id)
-    if patch_result is not None:
-        error = (patch_result.payload.get("response") or {}).get("error")
+    gated_result = results_by_tool_use_id.get(pending.tool_use_id)
+    if gated_result is not None:
+        error = (gated_result.payload.get("response") or {}).get("error")
         if error:
-            return "failed", f"Patch conflict: {error}"
-    patch_seq = patch_result.seq or 0 if patch_result is not None else 0
+            if pending.tool_name == "apply_patch":
+                return "failed", f"Patch conflict: {error}"
+            return "failed", f"{pending.tool_name!r} call failed: {error}"
+    gated_seq = gated_result.seq or 0 if gated_result is not None else 0
 
-    failing_commands: list[tuple[Optional[str], Any]] = []
-    for event in events:
-        if not (
-            event.type is EventType.TOOL_CALL
-            and event.payload.get("tool_name") == "run_command"
-            and (event.seq or 0) > patch_seq
-        ):
-            continue
-        result_event = results_by_tool_use_id.get(event.payload.get("tool_use_id"))
-        if result_event is None:
-            continue
-        result = (result_event.payload.get("response") or {}).get("result")
-        if isinstance(result, dict) and result.get("returncode") not in (0, None):
-            failing_commands.append(
-                (event.payload.get("params", {}).get("cmd"), result.get("returncode"))
-            )
-
-    if failing_commands:
-        return "failed", f"Test(s) failed after applying the fix: {failing_commands}"
+    if pending.tool_name == "apply_patch":
+        failing_commands: list[tuple[Optional[str], Any]] = []
+        for event in events:
+            if not (
+                event.type is EventType.TOOL_CALL
+                and event.payload.get("tool_name") == "run_command"
+                and (event.seq or 0) > gated_seq
+            ):
+                continue
+            result_event = results_by_tool_use_id.get(event.payload.get("tool_use_id"))
+            if result_event is None:
+                continue
+            result = (result_event.payload.get("response") or {}).get("result")
+            if isinstance(result, dict) and result.get("returncode") not in (0, None):
+                failing_commands.append(
+                    (event.payload.get("params", {}).get("cmd"), result.get("returncode"))
+                )
+        if failing_commands:
+            return "failed", f"Test(s) failed after applying the fix: {failing_commands}"
 
     if resumed.status is RunStatus.COMPLETE:
-        return "fixed", resumed.final_answer or "Patch applied."
+        if pending.tool_name == "apply_patch":
+            return "fixed", resumed.final_answer or "Patch applied."
+        return "failed", (
+            "The gated call was approved, but the model never actually "
+            "proposed a patch afterward."
+        )
     if resumed.status is RunStatus.WAITING_APPROVAL:
         return (
             "failed",
-            "A second patch was proposed; fix mode only handles one "
+            "A second gated call was made; fix mode only handles one "
             "approval per finding.",
         )
     return "failed", f"Run ended as {resumed.status.value} after applying the fix."
@@ -243,6 +279,7 @@ def fix_finding(
     max_wall_clock_seconds: float = DEFAULT_MAX_WALL_CLOCK_SECONDS,
     event_log_path: Optional[Union[str, Path]] = None,
     confine_command_paths: bool = False,
+    mcp_toolset: Optional[MCPToolset] = None,
 ) -> FixResult:
     """Propose and, if approved, apply a fix for one finding.
 
@@ -251,9 +288,12 @@ def fix_finding(
         project_root: Directory the file-editing/shell tools are
             sandboxed to.
         approve_fn: Called with ``(finding, PendingPatch)`` once the run
-            pauses on a proposed patch; return ``True`` to approve,
-            ``False`` to reject. Never called more than once per finding
-            — fix mode handles exactly one approval decision per finding.
+            pauses on a gated call — almost always ``apply_patch``, but
+            can be an MCP tool's call instead (see ``mcp_toolset``);
+            return ``True`` to approve, ``False`` to reject. Never called
+            more than once per finding — fix mode handles exactly one
+            approval decision per finding, whatever tool it turns out to
+            gate.
         client: Anthropic client for the direct (non-routed) path.
         router: Enables model routing. Omitted (the default) means the
             agent talks directly to ``client``.
@@ -267,6 +307,18 @@ def fix_finding(
         confine_command_paths: Passed through to
             :func:`~agentmeshai.tools.register_default_tools` — see
             ``task_mode.run_task``'s matching argument.
+        mcp_toolset: An already-connected
+            :class:`~agentmeshai.mcp_integration.MCPToolset` (built,
+            `.connect()`-ed, and owned by the caller — a CLI, typically;
+            not closed here), whose tools are registered onto this
+            finding's own registry. Every tool from a server not marked
+            `trusted` is added to `requires_approval_for` alongside
+            `apply_patch` — still subject to the one-approval-per-finding
+            limit above, so a model that uses a gated MCP tool *and*
+            proposes a patch in the same finding only gets the first of
+            the two resolved; the second is reported `failed`.
+            `register()` is safe to call once per finding's fresh
+            registry — see `MCPToolset.register`'s own docstring.
 
     Returns:
         This finding's outcome — never raises for a rejected or
@@ -276,6 +328,8 @@ def fix_finding(
     register_default_tools(
         registry, project_root, confine_command_paths=confine_command_paths
     )
+    if mcp_toolset is not None:
+        mcp_toolset.register(registry)
 
     config = AgentConfig(
         name=f"fix-{finding.id}",
@@ -284,7 +338,10 @@ def fix_finding(
         max_steps=max_steps,
         max_cost_usd=max_cost_usd,
         max_wall_clock_seconds=max_wall_clock_seconds,
-        requires_approval_for=["apply_patch"],
+        requires_approval_for=(
+            ["apply_patch"]
+            + (mcp_toolset.gated_tool_names if mcp_toolset is not None else [])
+        ),
         model_override=model if router is not None else None,
     )
     agent = Agent(
@@ -326,7 +383,7 @@ def fix_finding(
 
     approved = approve_fn(finding, pending)
     resumed = agent.resume(state, approved=approved)
-    outcome, detail = _classify_outcome(resumed, approved, pending.tool_use_id)
+    outcome, detail = _classify_outcome(resumed, approved, pending)
 
     return FixResult(
         finding_id=finding.id,
@@ -351,6 +408,7 @@ def run_fix(
     max_wall_clock_seconds: float = DEFAULT_MAX_WALL_CLOCK_SECONDS,
     event_log_path: Optional[Union[str, Path]] = None,
     confine_command_paths: bool = False,
+    mcp_toolset: Optional[MCPToolset] = None,
 ) -> FixSummary:
     """Fix each finding in turn, one independent agent run at a time.
 
@@ -370,6 +428,11 @@ def run_fix(
             one out of a shared file is unambiguous).
         confine_command_paths: See `fix_finding`, shared across every
             finding.
+        mcp_toolset: See `fix_finding` — the same already-connected
+            toolset is reused across every finding (each still gets its
+            own fresh `ToolRegistry`; `MCPToolset.register` is safe to
+            call once per finding this way), rather than reconnecting a
+            server once per finding.
 
     Returns:
         Every finding's outcome, in the order given.
@@ -388,6 +451,7 @@ def run_fix(
             max_wall_clock_seconds=max_wall_clock_seconds,
             event_log_path=event_log_path,
             confine_command_paths=confine_command_paths,
+            mcp_toolset=mcp_toolset,
         )
         for finding in findings
     ]

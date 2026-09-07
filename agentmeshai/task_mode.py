@@ -19,6 +19,7 @@ from typing import Any, Optional, Union
 
 from .agent import Agent
 from .context_compression import ContextOptimizer
+from .mcp_integration import MCPToolset
 from .models import AgentConfig, EventType, RunState, RunStatus
 from .registry import ToolRegistry
 from .router import ModelRouter
@@ -98,6 +99,8 @@ def run_task(
     event_log_path: Optional[Union[str, Path]] = None,
     run_id: Optional[str] = None,
     confine_command_paths: bool = False,
+    mcp_toolset: Optional[MCPToolset] = None,
+    mcp_auto_approve: bool = False,
 ) -> TaskSummary:
     """Run one task-mode session: explore, edit, verify, summarize.
 
@@ -135,6 +138,26 @@ def run_task(
             whose arguments resolve outside ``project_root``. Off by
             default; see ``CommandRunner.confine_paths`` for exactly what
             this heuristic does and does not catch.
+        mcp_toolset: An already-connected
+            :class:`~agentmeshai.mcp_integration.MCPToolset` (built,
+            `.connect()`-ed, and owned by the caller — a CLI, typically;
+            not closed here), whose tools are registered onto this
+            task's registry. Every tool from a server not marked
+            `trusted` is added to `requires_approval_for` — the *only*
+            thing task mode ever gates, since `apply_patch`/`write_file`
+            never are (task mode is meant to run unattended). Because
+            nothing is watching to resolve a pause interactively, this
+            run auto-resolves any it hits itself, using
+            `mcp_auto_approve` as a blanket policy — see that argument.
+        mcp_auto_approve: Whether to approve every gated call this run
+            makes (from an untrusted MCP server — see `mcp_toolset`).
+            Off by default: with no human to ask, a gated call is denied
+            (the model is told why and can continue or explain itself,
+            exactly like any other denial), never left unresolved. Set
+            true only once you've decided this specific run should trust
+            those calls; mark the server `trusted` in its settings
+            instead for a standing decision that applies to every run,
+            not just this one.
 
     Returns:
         A summary of what happened, regardless of whether the task
@@ -145,6 +168,8 @@ def run_task(
     register_default_tools(
         registry, project_root, confine_command_paths=confine_command_paths
     )
+    if mcp_toolset is not None:
+        mcp_toolset.register(registry)
 
     config = AgentConfig(
         name="task-mode",
@@ -153,7 +178,9 @@ def run_task(
         max_steps=max_steps,
         max_cost_usd=max_cost_usd,
         max_wall_clock_seconds=max_wall_clock_seconds,
-        requires_approval_for=[],
+        requires_approval_for=(
+            mcp_toolset.gated_tool_names if mcp_toolset is not None else []
+        ),
         model_override=model if (router is not None and model is not None) else None,
     )
     agent = Agent(
@@ -166,6 +193,21 @@ def run_task(
     )
 
     state = agent.run(task_description, run_id=run_id)
+    while state.status is RunStatus.WAITING_APPROVAL:
+        # No human is watching an unattended `agent do` run to resolve
+        # this the way fix/chat mode's real prompts do, so it's resolved
+        # right here, by policy, rather than left hanging indefinitely.
+        state = agent.resume(
+            state,
+            approved=mcp_auto_approve,
+            resolver_note=(
+                "auto-approved: mcp_auto_approve=True for this task-mode run"
+                if mcp_auto_approve
+                else "denied: task mode has no interactive approval loop; "
+                "pass mcp_auto_approve=True (--yes) to approve, or mark "
+                "the server trusted to never gate it"
+            ),
+        )
     return _summarize(state)
 
 

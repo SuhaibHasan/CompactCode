@@ -233,6 +233,40 @@ def test_toolset_gates_untrusted_servers_by_default() -> None:
         toolset.close()
 
 
+def test_toolset_register_is_repeatable_against_different_registries() -> None:
+    """The pattern fix_mode.run_fix needs: one connected toolset, shared
+    across N findings, each with its own fresh registry -- gated_tool_names
+    must not grow with every extra call."""
+    toolset = MCPToolset(MCPSettings(servers={"echo": echo_server_settings()}))
+    try:
+        toolset.connect()
+        expected = {"mcp__echo__echo", "mcp__echo__add", "mcp__echo__always_fails"}
+        assert set(toolset.gated_tool_names) == expected
+
+        for _ in range(3):
+            registry = ToolRegistry()
+            toolset.register(registry)
+            assert set(registry.names()) == expected
+
+        assert set(toolset.gated_tool_names) == expected
+        assert len(toolset.gated_tool_names) == len(expected)  # no duplicates
+    finally:
+        toolset.close()
+
+
+def test_toolset_gated_tool_names_populated_by_connect_not_register() -> None:
+    toolset = MCPToolset(MCPSettings(servers={"echo": echo_server_settings()}))
+    try:
+        toolset.connect()
+        assert set(toolset.gated_tool_names) == {
+            "mcp__echo__echo",
+            "mcp__echo__add",
+            "mcp__echo__always_fails",
+        }  # already populated -- register() was never called
+    finally:
+        toolset.close()
+
+
 def test_toolset_does_not_gate_a_trusted_server() -> None:
     toolset = MCPToolset(MCPSettings(servers={"echo": echo_server_settings(trusted=True)}))
     registry = ToolRegistry()

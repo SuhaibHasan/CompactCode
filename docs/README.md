@@ -25,7 +25,7 @@ For end-to-end runnable programs, see [`../examples/`](../examples/).
 | [`scan-mode.md`](scan-mode.md) | `agentmeshai.scan_mode` | The `compy scan [path]` CLI command: a hand-wired scan/aggregate/report task graph over `Orchestrator`, read-only scan nodes, Python-assigned finding ids, and `findings.json` for a later fix step |
 | [`fix-mode.md`](fix-mode.md) | `agentmeshai.fix_mode` | The `compy fix <finding-id>` / `compy fix --all --file <path>` CLI commands: one finding at a time through the single-agent loop, `apply_patch` gated behind the framework's own approval mechanism, outcomes (fixed/skipped/failed) computed from the run's own events rather than the model's self-report |
 | [`chat-mode.md`](chat-mode.md) | `agentmeshai.chat_mode`, `agentmeshai.cli` | The `compy chat` CLI command: a persistent, multi-turn REPL built on `Agent`'s new `run_turn`/`resume_turn` methods, history that survives across turns in a live in-memory message list, the same approval gate as fix mode (multiple pauses per turn allowed), and running token/cost totals via `/cost` and a session summary on exit |
-| [`mcp.md`](mcp.md) | `agentmeshai.mcp_integration` | Connects external MCP servers' tools onto an ordinary `ToolRegistry` (namespaced, approval-gated by default, replay-safe with zero special-casing), via a background-thread sync/async bridge — wired into `compy chat` only, for now |
+| [`mcp.md`](mcp.md) | `agentmeshai.mcp_integration` | Connects external MCP servers' tools onto an ordinary `ToolRegistry` (namespaced, approval-gated by default, replay-safe with zero special-casing), via a background-thread sync/async bridge — wired into `compy do`/`compy fix`/`compy chat` |
 
 ## Reading order
 
@@ -62,9 +62,10 @@ If you're new to the repo:
     `agent.md`'s own `Agent` (`run_turn`/`resume_turn`) rather than just
     composing the existing ones, so it depends on everything above it.
 12. **`mcp.md`** — last; an external-tool source registered the same way
-    `tools.md`'s own tools are, wired into `chat-mode.md` specifically
-    (the one mode with both a human watching and a working
-    approval-resolution loop), so read that first.
+    `tools.md`'s own tools are, wired into `task-mode.md`/`fix-mode.md`/
+    `chat-mode.md` (each resolving a gated call differently — a blanket
+    policy, a one-per-finding decision, or a real human prompt — so read
+    all three first).
 
 ## Module layout
 

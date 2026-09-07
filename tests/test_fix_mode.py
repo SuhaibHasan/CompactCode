@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from agentmeshai.cli import format_fix_summary, main
-from agentmeshai.fix_mode import FixSummary, fix_finding, load_findings, run_fix
+from agentmeshai.fix_mode import FixSummary, PendingPatch, fix_finding, load_findings, run_fix
 from agentmeshai.scan_mode import Finding
 from tests.test_agent import FakeClient, FakeResponse, text_block, tool_use_block
 from tests.test_tools import make_diff
@@ -298,9 +298,11 @@ def test_cli_fix_single_finding_by_id(tmp_path, monkeypatch) -> None:
 
     assert exit_code == 0
     assert [f.id for f in captured["findings"]] == ["F1"]
-    # --yes builds an auto-approving callback.
-    assert captured["approve_fn"](make_finding(), None) is True
+    # --yes builds a callback that auto-approves apply_patch specifically.
+    pending = PendingPatch(tool_use_id="tu_1", tool_name="apply_patch", params={}, reasoning="")
+    assert captured["approve_fn"](make_finding(), pending) is True
     assert captured["confine_command_paths"] is False  # off unless asked for
+    assert captured["mcp_toolset"] is None  # off unless asked for
 
 
 def test_cli_confine_command_paths_flag_reaches_run_fix(tmp_path, monkeypatch) -> None:

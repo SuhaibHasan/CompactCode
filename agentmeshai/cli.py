@@ -94,6 +94,21 @@ def _add_command_confinement_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_mcp_config_arg(parser: argparse.ArgumentParser) -> None:
+    """`--mcp-config`: shared by every mode MCP is wired into (do/fix/chat
+    — scan mode's read-only nodes never get it, by design)."""
+    parser.add_argument(
+        "--mcp-config",
+        default=None,
+        metavar="PATH",
+        help="Path to an MCP settings JSON file (see mcp_settings.example.json) "
+        "connecting one or more MCP servers' tools in. Every tool from a "
+        "server not marked \"trusted\" is approval-gated. Requires the "
+        "optional `mcp` package (`pip install agentmeshai[mcp]`). See "
+        "docs/mcp.md.",
+    )
+
+
 def _add_router_and_optimizer_args(parser: argparse.ArgumentParser) -> None:
     """Flags shared by every mode: routing, compression, recording."""
     parser.add_argument(
@@ -207,6 +222,16 @@ def _add_do_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         help="Wall-clock time ceiling, in seconds "
         f"(default: {DEFAULT_MAX_WALL_CLOCK_SECONDS}).",
     )
+    _add_mcp_config_arg(parser)
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Auto-approve every gated call this run makes, from an "
+        "untrusted MCP server (see --mcp-config) -- the only thing task "
+        "mode ever gates, since it runs unattended. Off by default: with "
+        "no human to ask, a gated call is denied and the model is told "
+        "why, rather than left unresolved.",
+    )
     _add_command_confinement_arg(parser)
     _add_router_and_optimizer_args(parser)
 
@@ -259,18 +284,25 @@ def _run_do(args: argparse.Namespace) -> int:
     if args.max_wall_clock is not None:
         budget_kwargs["max_wall_clock_seconds"] = args.max_wall_clock
 
-    summary = run_task(
-        args.task,
-        args.project_root,
-        router=_router_from_args(args),
-        context_optimizer=_optimizer_from_args(args),
-        model=args.model,
-        event_log_path=args.event_log,
-        confine_command_paths=args.confine_command_paths,
-        **budget_kwargs,
-    )
-    print(format_summary(summary))
-    return 0 if summary.status == "COMPLETE" else 1
+    mcp_toolset = _mcp_toolset_from_args(args)
+    try:
+        summary = run_task(
+            args.task,
+            args.project_root,
+            router=_router_from_args(args),
+            context_optimizer=_optimizer_from_args(args),
+            model=args.model,
+            event_log_path=args.event_log,
+            confine_command_paths=args.confine_command_paths,
+            mcp_toolset=mcp_toolset,
+            mcp_auto_approve=args.yes,
+            **budget_kwargs,
+        )
+        print(format_summary(summary))
+        return 0 if summary.status == "COMPLETE" else 1
+    finally:
+        if mcp_toolset is not None:
+            mcp_toolset.close()
 
 
 # ---------------------------------------------------------------------------
@@ -460,20 +492,38 @@ def _add_fix_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         help="Wall-clock time ceiling per finding, in seconds "
         f"(default: {FIX_DEFAULT_MAX_WALL_CLOCK_SECONDS}).",
     )
+    _add_mcp_config_arg(parser)
     _add_command_confinement_arg(parser)
     _add_router_and_optimizer_args(parser)
 
 
 def _interactive_approve(finding: Finding, pending: PendingPatch) -> bool:
-    """The real approval gate: show the diff and reasoning, ask on stdin."""
-    print(f"\n--- Proposed patch for finding {finding.id} ({finding.severity}) ---")
-    print(f"Finding: {finding.description}")
-    print(f"File: {pending.path}")
-    if pending.reasoning:
-        print(f"Reasoning: {pending.reasoning}")
-    print("Diff:")
-    print(pending.diff)
-    answer = input("Approve this patch? [y/N]: ").strip().lower()
+    """The real approval gate: show what's pending and its reasoning, ask on stdin.
+
+    `apply_patch` keeps its own diff-focused rendering; any other gated
+    tool — most commonly an untrusted MCP server's, if one is checked
+    before the patch is proposed — gets a generic one showing its name
+    and raw arguments instead, since there's no diff to show.
+    """
+    if pending.tool_name == "apply_patch":
+        print(f"\n--- Proposed patch for finding {finding.id} ({finding.severity}) ---")
+        print(f"Finding: {finding.description}")
+        print(f"File: {pending.path}")
+        if pending.reasoning:
+            print(f"Reasoning: {pending.reasoning}")
+        print("Diff:")
+        print(pending.diff)
+        prompt = "Approve this patch? [y/N]: "
+    else:
+        print(f"\n--- Pending tool call for finding {finding.id} ({finding.severity}) ---")
+        print(f"Finding: {finding.description}")
+        print(f"Tool: {pending.tool_name}")
+        if pending.reasoning:
+            print(f"Reasoning: {pending.reasoning}")
+        print("Arguments:")
+        print(json.dumps(pending.params, indent=2, default=str))
+        prompt = "Approve this tool call? [y/N]: "
+    answer = input(prompt).strip().lower()
     return answer in ("y", "yes")
 
 
@@ -528,21 +578,34 @@ def _run_fix(args: argparse.Namespace) -> int:
     if args.max_wall_clock is not None:
         budget_kwargs["max_wall_clock_seconds"] = args.max_wall_clock
 
-    approve_fn = (lambda finding, pending: True) if args.yes else _interactive_approve
+    def _fix_approve_fn(finding: Finding, pending: PendingPatch) -> bool:
+        # --yes only ever concerns apply_patch, its original single
+        # purpose; an untrusted MCP server's tool is a different trust
+        # decision and always goes through the real prompt regardless,
+        # exactly like chat mode's --auto-approve.
+        if args.yes and pending.tool_name == "apply_patch":
+            return True
+        return _interactive_approve(finding, pending)
 
-    summary = run_fix(
-        findings,
-        args.project_root,
-        approve_fn=approve_fn,
-        router=_router_from_args(args),
-        context_optimizer=_optimizer_from_args(args),
-        model=args.model,
-        event_log_path=args.event_log,
-        confine_command_paths=args.confine_command_paths,
-        **budget_kwargs,
-    )
-    print(format_fix_summary(summary))
-    return 0 if not summary.failed else 1
+    mcp_toolset = _mcp_toolset_from_args(args)
+    try:
+        summary = run_fix(
+            findings,
+            args.project_root,
+            approve_fn=_fix_approve_fn,
+            router=_router_from_args(args),
+            context_optimizer=_optimizer_from_args(args),
+            model=args.model,
+            event_log_path=args.event_log,
+            confine_command_paths=args.confine_command_paths,
+            mcp_toolset=mcp_toolset,
+            **budget_kwargs,
+        )
+        print(format_fix_summary(summary))
+        return 0 if not summary.failed else 1
+    finally:
+        if mcp_toolset is not None:
+            mcp_toolset.close()
 
 
 # ---------------------------------------------------------------------------
