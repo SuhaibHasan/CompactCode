@@ -21,12 +21,17 @@ from agentmeshai.agent import Agent
 from agentmeshai.context_compression import ContextOptimizer
 from agentmeshai.registry import ToolRegistry
 from agentmeshai.scan_mode import (
+    Finding,
     ScanSummary,
     _extract_json_array,
+    _extract_json_object,
     _normalize_finding,
     _read_only_registry,
     discover_files,
+    findings_to_json,
+    merge_findings,
     run_scan,
+    verify_finding,
 )
 from tests.test_agent import FakeClient, FakeResponse, text_block, tool_use_block
 
@@ -416,3 +421,212 @@ def test_cli_scan_returns_nonzero_when_not_complete(monkeypatch) -> None:
     exit_code = main(["scan", ".", "--findings-json", "/tmp/unused_findings.json"])
 
     assert exit_code == 1
+
+
+# ---------------------------------------------------------------------------
+# `Finding.status` and `merge_findings` — re-scanning the same report
+# ---------------------------------------------------------------------------
+
+
+def _finding(id, file, description, *, status="open", severity="medium"):
+    return Finding(
+        id=id,
+        file=file,
+        line_range=[1, 2],
+        severity=severity,
+        description=description,
+        suggested_fix="fix it",
+        status=status,
+    )
+
+
+def test_finding_status_defaults_to_open() -> None:
+    finding = Finding(
+        id="F1", file="a.py", line_range=[1, 2], severity="low",
+        description="x", suggested_fix="y",
+    )
+    assert finding.status == "open"
+    assert finding.to_dict()["status"] == "open"
+
+
+def test_finding_loads_from_json_without_a_status_field() -> None:
+    # A findings.json written before this field existed: Finding(**item)
+    # must still work, defaulting to "open" rather than raising.
+    from agentmeshai.fix_mode import load_findings
+
+    old_style = [
+        {
+            "id": "F1", "file": "a.py", "line_range": [1, 2],
+            "severity": "low", "description": "x", "suggested_fix": "y",
+        }
+    ]
+    path_findings = json.dumps(old_style)
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+        handle.write(path_findings)
+        path = handle.name
+    findings = load_findings(path)
+    assert findings[0].status == "open"
+
+
+def test_merge_findings_keeps_an_unrediscovered_fixed_finding_unchanged() -> None:
+    old = [_finding("F1", "a.py", "Hardcoded API key", status="fixed")]
+    new: list[Finding] = []  # this scan no longer finds it -- expected, it's fixed
+
+    merged = merge_findings(old, new)
+
+    assert len(merged) == 1
+    assert merged[0].id == "F1"
+    assert merged[0].status == "fixed"
+
+
+def test_merge_findings_keeps_an_unrediscovered_open_finding_unchanged() -> None:
+    old = [_finding("F1", "a.py", "Hardcoded API key", status="open")]
+    new: list[Finding] = []  # a flaky miss this run -- must not silently vanish
+
+    merged = merge_findings(old, new)
+
+    assert len(merged) == 1
+    assert merged[0].id == "F1"
+    assert merged[0].status == "open"
+
+
+def test_merge_findings_refreshes_an_open_findings_content_but_keeps_its_id() -> None:
+    old = [_finding("F1", "a.py", "Hardcoded API key in auth.py", status="open")]
+    new = [_finding("F1", "a.py", "Hardcoded API key found in auth.py", severity="critical")]
+
+    merged = merge_findings(old, new)
+
+    assert len(merged) == 1
+    assert merged[0].id == "F1"  # kept, not the new run's own "F1"-by-coincidence
+    assert merged[0].status == "open"
+    assert merged[0].severity == "critical"  # refreshed from the new run
+    assert merged[0].description == "Hardcoded API key found in auth.py"
+
+
+def test_merge_findings_assigns_the_next_unused_id_to_a_genuinely_new_finding() -> None:
+    old = [_finding("F1", "a.py", "Hardcoded API key", status="fixed")]
+    new = [_finding("_", "b.py", "Bare except clause")]  # a different file entirely
+
+    merged = merge_findings(old, new)
+
+    assert {f.id for f in merged} == {"F1", "F2"}
+    new_one = next(f for f in merged if f.id == "F2")
+    assert new_one.status == "open"
+    assert new_one.file == "b.py"
+
+
+def test_merge_findings_reopens_a_fixed_finding_that_recurs() -> None:
+    old = [_finding("F3", "auth.py", "Hardcoded API key", status="fixed", severity="critical")]
+    new = [_finding("_", "auth.py", "Hardcoded API key found again", severity="critical")]
+
+    merged = merge_findings(old, new)
+
+    assert len(merged) == 1
+    assert merged[0].id == "F3"  # same finding recurring, not a new id
+    assert merged[0].status == "open"  # the fix didn't stick -- reopened
+    assert merged[0].description == "Hardcoded API key found again"
+
+
+def test_merge_findings_does_not_match_across_different_files() -> None:
+    old = [_finding("F1", "a.py", "Hardcoded API key", status="fixed")]
+    new = [_finding("_", "b.py", "Hardcoded API key")]  # same wording, different file
+
+    merged = merge_findings(old, new)
+
+    assert len(merged) == 2
+    old_one = next(f for f in merged if f.id == "F1")
+    assert old_one.status == "fixed"  # untouched -- no match on a different file
+    new_one = next(f for f in merged if f.id != "F1")
+    assert new_one.status == "open"
+    assert new_one.file == "b.py"
+
+
+def test_findings_to_json_round_trips_through_load_findings(tmp_path) -> None:
+    from agentmeshai.fix_mode import load_findings
+
+    findings = [_finding("F1", "a.py", "issue one", status="fixed")]
+    path = tmp_path / "findings.json"
+    path.write_text(findings_to_json(findings), encoding="utf-8")
+
+    loaded = load_findings(path)
+    assert loaded == findings
+
+
+# ---------------------------------------------------------------------------
+# `verify_finding` — a targeted recheck of one finding, for /scan-verify
+# ---------------------------------------------------------------------------
+
+
+def test_extract_json_object_parses_a_verdict() -> None:
+    assert _extract_json_object('{"still_present": false, "explanation": "gone"}') == {
+        "still_present": False,
+        "explanation": "gone",
+    }
+
+
+def test_extract_json_object_returns_none_for_an_array() -> None:
+    assert _extract_json_object("[1, 2, 3]") is None
+
+
+def test_verify_finding_reports_resolved_when_the_model_says_so(tmp_path) -> None:
+    finding = _finding("F1", "auth.py", "Hardcoded API key")
+    (tmp_path / "auth.py").write_text("API_KEY = os.environ['API_KEY']\n")
+    client = FakeClient(
+        [
+            FakeResponse(
+                [text_block('{"still_present": false, "explanation": "Now reads from env."}')],
+                "end_turn",
+            )
+        ]
+    )
+
+    still_present, explanation = verify_finding(finding, tmp_path, client=client)
+
+    assert still_present is False
+    assert explanation == "Now reads from env."
+
+
+def test_verify_finding_reports_still_present_when_the_model_says_so(tmp_path) -> None:
+    finding = _finding("F1", "auth.py", "Hardcoded API key")
+    (tmp_path / "auth.py").write_text("API_KEY = 'sk-hardcoded'\n")
+    client = FakeClient(
+        [
+            FakeResponse(
+                [text_block('{"still_present": true, "explanation": "Still hardcoded."}')],
+                "end_turn",
+            )
+        ]
+    )
+
+    still_present, explanation = verify_finding(finding, tmp_path, client=client)
+
+    assert still_present is True
+    assert explanation == "Still hardcoded."
+
+
+def test_verify_finding_defaults_to_still_present_on_an_unparseable_answer(tmp_path) -> None:
+    finding = _finding("F1", "auth.py", "Hardcoded API key")
+    (tmp_path / "auth.py").write_text("API_KEY = os.environ['API_KEY']\n")
+    client = FakeClient([FakeResponse([text_block("looks fixed to me")], "end_turn")])
+
+    still_present, explanation = verify_finding(finding, tmp_path, client=client)
+
+    assert still_present is True  # never guessed "fixed" from an unparseable answer
+    assert "Could not parse" in explanation
+
+
+def test_verify_finding_defaults_to_still_present_when_the_run_hits_its_budget(tmp_path) -> None:
+    finding = _finding("F1", "auth.py", "Hardcoded API key")
+    (tmp_path / "auth.py").write_text("API_KEY = 'sk-hardcoded'\n")
+    # One tool call, then a ceiling of 1 step -- the run cannot take the
+    # second step needed to answer, so it ends BUDGET_EXCEEDED rather than
+    # ever reaching a verdict.
+    client = FakeClient(
+        [FakeResponse([tool_use_block("tu_1", "read_file", {"path": "auth.py"})], "tool_use")]
+    )
+
+    still_present, explanation = verify_finding(finding, tmp_path, client=client, max_steps=1)
+
+    assert still_present is True
+    assert "before reaching a verdict" in explanation

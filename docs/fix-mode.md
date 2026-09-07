@@ -107,6 +107,18 @@ marked `trusted` is gated, same as `apply_patch`, and subject to the same
 one-approval-per-finding limit (see [The flow, per finding](#the-flow-per-finding)
 above). See [`mcp.md`](mcp.md) for the full picture.
 
+## The `/scan-fix` chat command
+
+`fix_finding` is also what `compy chat`'s `/scan-fix <report-path>
+<finding-id>` command calls, one finding at a time from inside an
+existing session rather than a separate CLI invocation — reusing that
+session's own interactive approval prompt. Unlike this page's `compy
+fix` CLI (which never writes back to `findings.json`), `/scan-fix`
+updates that finding's `status` to `"fixed"` in the report on a `"fixed"`
+outcome, so a later `/scan` (or `compy scan`) rerun keeps it fixed rather
+than reporting it as still open — see [`scan-mode.md`](scan-mode.md#re-scanning-the-same-report-merge_findings)
+and [`chat-mode.md`](chat-mode.md#slash-commands).
+
 ## Known limitations
 
 - **Exactly one approval per finding.** If the model proposes a second

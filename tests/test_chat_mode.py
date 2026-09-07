@@ -572,3 +572,335 @@ def test_cli_chat_repl_exits_gracefully_on_eof(tmp_path, monkeypatch, capsys) ->
     assert exit_code == 0
     assert "Session summary:" in out
     assert "Turns: 0" in out
+
+
+# ---------------------------------------------------------------------------
+# Bare `compy` defaults to `compy chat`
+# ---------------------------------------------------------------------------
+
+
+def test_bare_compy_with_no_args_defaults_to_chat(tmp_path, monkeypatch, capsys) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient([])
+
+    def fake_chat_session(project_root, **kwargs):
+        return ChatSession(project_root, client=client, **{k: v for k, v in kwargs.items() if k != "client"})
+
+    monkeypatch.setattr("agentmeshai.cli.ChatSession", fake_chat_session)
+    monkeypatch.chdir(project)
+
+    def raise_eof(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", raise_eof)
+
+    exit_code = main([])
+
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "Chat session started." in out
+
+
+def test_bare_compy_with_only_flags_still_defaults_to_chat(tmp_path, monkeypatch, capsys) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient([])
+
+    def fake_chat_session(project_root, **kwargs):
+        assert project_root == str(project)
+        return ChatSession(project_root, client=client, **{k: v for k, v in kwargs.items() if k != "client"})
+
+    monkeypatch.setattr("agentmeshai.cli.ChatSession", fake_chat_session)
+
+    def raise_eof(prompt=""):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", raise_eof)
+
+    exit_code = main(["--project-root", str(project)])
+
+    assert exit_code == 0
+
+
+def test_compy_do_is_not_redirected_to_chat(monkeypatch) -> None:
+    # A real subcommand must never be swallowed by the bare-compy default.
+    called = {}
+
+    def fake_run_do(args):
+        called["ran"] = True
+        return 0
+
+    monkeypatch.setattr("agentmeshai.cli._run_do", fake_run_do)
+    exit_code = main(["do", "a task"])
+
+    assert exit_code == 0
+    assert called.get("ran") is True
+
+
+# ---------------------------------------------------------------------------
+# `/scan`, `/scan-fix`, `/scan-verify` — the chat-mode slash commands
+# ---------------------------------------------------------------------------
+
+
+def _fake_chat_session_factory(client, monkeypatch):
+    def fake_chat_session(project_root, **kwargs):
+        return ChatSession(project_root, client=client, **{k: v for k, v in kwargs.items() if k != "client"})
+
+    monkeypatch.setattr("agentmeshai.cli.ChatSession", fake_chat_session)
+
+
+def test_cli_chat_scan_command_writes_findings_json_at_project_root(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from agentmeshai.scan_mode import Finding, ScanSummary
+
+    project = sample_repo(tmp_path)
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)
+
+    def fake_run_scan(path, **kwargs):
+        return ScanSummary(
+            status="COMPLETE",
+            files_scanned=["a.py"],
+            findings=[
+                Finding(
+                    id="F1", file="a.py", line_range=[1, 2], severity="high",
+                    description="Hardcoded key", suggested_fix="use env var",
+                )
+            ],
+            report_text="1 issue found.",
+        )
+
+    monkeypatch.setattr("agentmeshai.cli.run_scan", fake_run_scan)
+    inputs = iter(["/scan", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    report_path = project / "findings.json"
+    assert report_path.exists()
+    written = json.loads(report_path.read_text())
+    assert written == [
+        {
+            "id": "F1", "file": "a.py", "line_range": [1, 2], "severity": "high",
+            "description": "Hardcoded key", "suggested_fix": "use env var",
+            "status": "open",
+        }
+    ]
+    out = capsys.readouterr().out
+    assert "Wrote 1 finding(s) total to" in out
+
+
+def test_cli_chat_scan_command_merges_into_an_existing_report(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from agentmeshai.scan_mode import Finding, ScanSummary, findings_to_json
+
+    project = sample_repo(tmp_path)
+    existing = [
+        Finding(
+            id="F1", file="a.py", line_range=[1, 2], severity="high",
+            description="Hardcoded key", suggested_fix="use env var", status="fixed",
+        )
+    ]
+    (project / "findings.json").write_text(findings_to_json(existing), encoding="utf-8")
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)
+
+    def fake_run_scan(path, **kwargs):
+        return ScanSummary(status="COMPLETE", files_scanned=["b.py"], findings=[], report_text="")
+
+    monkeypatch.setattr("agentmeshai.cli.run_scan", fake_run_scan)
+    inputs = iter(["/scan", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    written = json.loads((project / "findings.json").read_text())
+    assert len(written) == 1
+    assert written[0]["id"] == "F1"
+    assert written[0]["status"] == "fixed"  # kept -- not rediscovered, but not dropped either
+    out = capsys.readouterr().out
+    assert "(1 previously known)" in out
+
+
+def test_cli_chat_scan_fix_command_marks_status_fixed_on_a_fixed_outcome(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from agentmeshai.fix_mode import FixResult
+    from agentmeshai.scan_mode import Finding, findings_to_json
+
+    project = sample_repo(tmp_path)
+    findings = [
+        Finding(
+            id="F1", file="a.py", line_range=[1, 2], severity="high",
+            description="Hardcoded key", suggested_fix="use env var",
+        )
+    ]
+    report_path = project / "findings.json"
+    report_path.write_text(findings_to_json(findings), encoding="utf-8")
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)
+
+    def fake_fix_finding(finding, project_root, *, approve_fn, **kwargs):
+        return FixResult(
+            finding_id=finding.id, outcome="fixed", detail="Fixed and tests pass.",
+            approved=True, diff="--diff--",
+        )
+
+    monkeypatch.setattr("agentmeshai.cli.fix_finding", fake_fix_finding)
+    inputs = iter([f"/scan-fix {report_path} F1", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    written = json.loads(report_path.read_text())
+    assert written[0]["status"] == "fixed"
+    out = capsys.readouterr().out
+    assert "[FIXED] F1: Fixed and tests pass." in out
+
+
+def test_cli_chat_scan_fix_command_leaves_status_open_on_a_skipped_outcome(
+    tmp_path, monkeypatch
+) -> None:
+    from agentmeshai.fix_mode import FixResult
+    from agentmeshai.scan_mode import Finding, findings_to_json
+
+    project = sample_repo(tmp_path)
+    findings = [
+        Finding(
+            id="F1", file="a.py", line_range=[1, 2], severity="high",
+            description="Hardcoded key", suggested_fix="use env var",
+        )
+    ]
+    report_path = project / "findings.json"
+    report_path.write_text(findings_to_json(findings), encoding="utf-8")
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)
+
+    def fake_fix_finding(finding, project_root, *, approve_fn, **kwargs):
+        return FixResult(
+            finding_id=finding.id, outcome="skipped", detail="Rejected.", approved=False,
+        )
+
+    monkeypatch.setattr("agentmeshai.cli.fix_finding", fake_fix_finding)
+    inputs = iter([f"/scan-fix {report_path} F1", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    written = json.loads(report_path.read_text())
+    assert written[0]["status"] == "open"  # unchanged -- nothing was actually fixed
+
+
+def test_cli_chat_scan_fix_command_reports_an_unknown_finding_id(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from agentmeshai.scan_mode import findings_to_json
+
+    project = sample_repo(tmp_path)
+    report_path = project / "findings.json"
+    report_path.write_text(findings_to_json([]), encoding="utf-8")
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)
+
+    inputs = iter([f"/scan-fix {report_path} F999", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "No finding with id 'F999'" in out
+
+
+def test_cli_chat_scan_verify_command_marks_fixed_when_resolved(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    from agentmeshai.scan_mode import Finding, findings_to_json
+
+    project = sample_repo(tmp_path)
+    findings = [
+        Finding(
+            id="F1", file="a.py", line_range=[1, 2], severity="high",
+            description="Hardcoded key", suggested_fix="use env var",
+        )
+    ]
+    report_path = project / "findings.json"
+    report_path.write_text(findings_to_json(findings), encoding="utf-8")
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)
+
+    def fake_verify_finding(finding, project_root, **kwargs):
+        return False, "Now reads from the environment."
+
+    monkeypatch.setattr("agentmeshai.cli.verify_finding", fake_verify_finding)
+    inputs = iter([f"/scan-verify {report_path} F1", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    written = json.loads(report_path.read_text())
+    assert written[0]["status"] == "fixed"
+    out = capsys.readouterr().out
+    assert "[F1] Resolved: Now reads from the environment." in out
+
+
+def test_cli_chat_scan_verify_command_leaves_open_when_still_present(
+    tmp_path, monkeypatch
+) -> None:
+    from agentmeshai.scan_mode import Finding, findings_to_json
+
+    project = sample_repo(tmp_path)
+    findings = [
+        Finding(
+            id="F1", file="a.py", line_range=[1, 2], severity="high",
+            description="Hardcoded key", suggested_fix="use env var",
+        )
+    ]
+    report_path = project / "findings.json"
+    report_path.write_text(findings_to_json(findings), encoding="utf-8")
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)
+
+    def fake_verify_finding(finding, project_root, **kwargs):
+        return True, "Still hardcoded."
+
+    monkeypatch.setattr("agentmeshai.cli.verify_finding", fake_verify_finding)
+    inputs = iter([f"/scan-verify {report_path} F1", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    written = json.loads(report_path.read_text())
+    assert written[0]["status"] == "open"
+
+
+def test_cli_chat_unknown_slash_command_is_reported_not_sent_to_the_model(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    project = sample_repo(tmp_path)
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)  # never called -- proves this
+
+    inputs = iter(["/frobnicate", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "Unknown command: '/frobnicate'" in out
+
+
+def test_cli_chat_help_command_lists_the_slash_commands(tmp_path, monkeypatch, capsys) -> None:
+    project = sample_repo(tmp_path)
+    _fake_chat_session_factory(FakeClient([]), monkeypatch)
+
+    inputs = iter(["/help", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
+
+    exit_code = main(["chat", "--project-root", str(project)])
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "/scan [path]" in out
+    assert "/scan-fix <report-path> <finding-id>" in out
+    assert "/scan-verify <report-path> <finding-id>" in out

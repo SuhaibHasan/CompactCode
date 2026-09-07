@@ -21,7 +21,7 @@ that is a later build step's job (``compy fix``), reading the
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
@@ -43,7 +43,10 @@ __all__ = [
     "Finding",
     "ScanSummary",
     "discover_files",
+    "findings_to_json",
+    "merge_findings",
     "run_scan",
+    "verify_finding",
 ]
 
 #: Model used when no router/override applies.
@@ -110,6 +113,24 @@ _REPORT_SYSTEM_PROMPT = (
     "empty, say plainly that no issues were found."
 )
 
+_VERIFY_SYSTEM_PROMPT = (
+    "You are checking whether a previously reported code-review finding "
+    "has already been resolved. You will be given the original finding "
+    "(file, description, suggested fix) and can read the current file "
+    "content via read_file (glob_files/search_text are also available, "
+    "e.g. if the fix moved code elsewhere). Decide whether the issue "
+    "still exists in the current code. Respond with ONLY a JSON object "
+    "(no other text, no markdown code fence), shaped exactly as: "
+    '{"still_present": true|false, "explanation": "..."}.'
+)
+
+#: How similar (0-100, rapidfuzz's `token_set_ratio`) a freshly-found
+#: finding's description must be to an old one, on the same file, to be
+#: treated as "the same finding recurring" rather than a brand new one —
+#: see `merge_findings`. Chosen generously: the model's own wording for
+#: the same underlying issue can vary noticeably between scan runs.
+_MERGE_MATCH_THRESHOLD = 65
+
 
 @dataclass
 class Finding:
@@ -119,13 +140,22 @@ class Finding:
         id: Assigned in Python after the aggregate node runs (``F1``,
             ``F2``, ...) — never trusted from the model's own output, so
             ``findings.json`` is always internally consistent even if a
-            model-assigned id was missing or duplicated.
+            model-assigned id was missing or duplicated. Stable across a
+            re-scan that reuses the same report file — see
+            `merge_findings`.
         file: Path as given to the scan node (project-relative).
         line_range: ``[start, end]``, 1-indexed and inclusive.
         severity: One of ``critical``/``high``/``medium``/``low``.
         description: What the issue is.
         suggested_fix: A short summary of how to fix it — never applied
             automatically; that's a later build step's job.
+        status: ``"open"`` (default) or ``"fixed"``. A fresh `run_scan`
+            never sets this to anything but ``"open"`` — only
+            `merge_findings` (an unchanged old finding keeps its status)
+            and the `/scan-fix`/`/scan-verify` chat commands ever record
+            ``"fixed"``. Defaults to ``"open"`` so an older
+            ``findings.json`` written before this field existed still
+            loads correctly via `load_findings`.
     """
 
     id: str
@@ -134,6 +164,7 @@ class Finding:
     severity: str
     description: str
     suggested_fix: str
+    status: str = "open"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -143,7 +174,13 @@ class Finding:
             "severity": self.severity,
             "description": self.description,
             "suggested_fix": self.suggested_fix,
+            "status": self.status,
         }
+
+
+def findings_to_json(findings: list[Finding]) -> str:
+    """Render any list of findings as ``findings.json``'s machine-readable body."""
+    return json.dumps([finding.to_dict() for finding in findings], indent=2)
 
 
 @dataclass
@@ -182,7 +219,7 @@ class ScanSummary:
 
     def to_findings_json(self) -> str:
         """Render :attr:`findings` as the machine-readable ``findings.json`` body."""
-        return json.dumps([finding.to_dict() for finding in self.findings], indent=2)
+        return findings_to_json(self.findings)
 
 
 def discover_files(
@@ -271,6 +308,24 @@ def _extract_json_array(text: Optional[str]) -> Optional[list[Any]]:
     return parsed if isinstance(parsed, list) else None
 
 
+def _extract_json_object(text: Optional[str]) -> Optional[dict[str, Any]]:
+    """Like `_extract_json_array`, but for a single JSON object — used by
+    `verify_finding`'s yes/no verdict rather than a findings list."""
+    if text is None:
+        return None
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = stripped.strip("`")
+        newline = stripped.find("\n")
+        if newline != -1 and not stripped[:newline].strip().startswith(("[", "{")):
+            stripped = stripped[newline + 1 :]
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _normalize_finding(raw: Any, index: int) -> Optional[Finding]:
     """Coerce one raw parsed finding into a :class:`Finding`, or ``None`` if unusable."""
     if not isinstance(raw, dict):
@@ -299,6 +354,80 @@ def _normalize_finding(raw: Any, index: int) -> Optional[Finding]:
         description=str(raw.get("description", "")),
         suggested_fix=str(raw.get("suggested_fix", "")),
     )
+
+
+def _next_available_id(findings: list[Finding]) -> int:
+    """The next unused ``F<n>`` number, given every id already in use.
+
+    Never reuses a number just because a low one is currently free (e.g.
+    after a finding list has been filtered) — always one past the
+    highest number seen, so a brand-new finding's id never collides with
+    one a stale reference (a chat message, a bug tracker) might still
+    point at.
+    """
+    highest = 0
+    for finding in findings:
+        if finding.id.startswith("F") and finding.id[1:].isdigit():
+            highest = max(highest, int(finding.id[1:]))
+    return highest + 1
+
+
+def merge_findings(old: list[Finding], new: list[Finding]) -> list[Finding]:
+    """Merge a fresh scan's findings into a previous report, in place of a
+    blind overwrite — so running a scan twice against the same report
+    updates it rather than reshuffling every id and losing which findings
+    were already fixed.
+
+    Every old finding is matched against the freshly-scanned ones on the
+    same file, by how similar its description is (rapidfuzz's
+    `token_set_ratio`, tolerant of the model wording the same underlying
+    issue differently between runs — see `_MERGE_MATCH_THRESHOLD`):
+
+    - Matched, and the old finding was `"fixed"`: the issue has recurred
+      (or the fix didn't stick) — reopened, keeping the old finding's id
+      but the new run's fresher description/severity/suggested_fix.
+    - Matched, and the old finding was still `"open"`: same issue, same
+      id, refreshed content from the new run.
+    - An old finding with no match this round is kept completely
+      unchanged, `"fixed"` or `"open"` alike — a rescan is additive, never
+      a silent close. A model not redetecting an `"open"` finding this
+      time doesn't mean it was fixed (that's what `/scan-verify` is for,
+      an explicit, targeted check); losing track of a `"fixed"` finding
+      just because it's no longer detected would erase real history for
+      no reason.
+    - A freshly-scanned finding matching no old one is new, and gets the
+      next unused id.
+
+    Returns:
+        Every old finding (unchanged or refreshed-in-place), in its
+        original order, followed by genuinely new findings in the order
+        the scan discovered them.
+    """
+    from rapidfuzz import fuzz
+
+    remaining_new = list(new)
+    merged: list[Finding] = []
+    for old_finding in old:
+        best_index: Optional[int] = None
+        best_score = -1.0
+        for index, candidate in enumerate(remaining_new):
+            if candidate.file != old_finding.file:
+                continue
+            score = fuzz.token_set_ratio(old_finding.description, candidate.description)
+            if score > best_score:
+                best_score = score
+                best_index = index
+        if best_index is not None and best_score >= _MERGE_MATCH_THRESHOLD:
+            candidate = remaining_new.pop(best_index)
+            merged.append(replace(candidate, id=old_finding.id, status="open"))
+        else:
+            merged.append(old_finding)
+
+    next_id = _next_available_id(old + new)
+    for candidate in remaining_new:
+        merged.append(replace(candidate, id=f"F{next_id}", status="open"))
+        next_id += 1
+    return merged
 
 
 def _agent_factory_for(
@@ -570,3 +699,86 @@ def _summarize(
         tokens_before_compression=tokens_before_compression,
         tokens_after_compression=tokens_after_compression,
     )
+
+
+def verify_finding(
+    finding: Finding,
+    project_root: Union[str, Path],
+    *,
+    client: Any = None,
+    router: Optional[ModelRouter] = None,
+    context_optimizer: Optional[ContextOptimizer] = None,
+    model: Optional[str] = None,
+    max_cost_usd: float = DEFAULT_NODE_MAX_COST_USD,
+    max_steps: int = DEFAULT_NODE_MAX_STEPS,
+    max_wall_clock_seconds: float = DEFAULT_NODE_MAX_WALL_CLOCK_SECONDS,
+    event_log_path: Optional[Union[str, Path]] = None,
+) -> tuple[bool, str]:
+    """Re-check one finding against the file's current content.
+
+    For when a finding was fixed by hand rather than through
+    ``compy fix``/``/scan-fix`` — there is no run of ours that already
+    knows the outcome, so this re-derives one: a single read-only agent
+    run (the same tool shape a scan node itself gets — see
+    `_read_only_registry`), asked to decide whether the issue still
+    exists. Cheap and targeted compared to re-running `run_scan` over the
+    whole project just to recheck one finding.
+
+    Args:
+        finding: The finding to recheck — its own file/description/
+            suggested_fix become the goal; nothing here reads or writes
+            a findings.json itself (a caller like the `/scan-verify` chat
+            command owns doing that with the returned verdict).
+        project_root: Directory `read_file`/`glob_files`/`search_text`
+            are sandboxed to.
+        client, router, context_optimizer, model: See `run_scan`.
+        max_cost_usd, max_steps, max_wall_clock_seconds: Ceilings for
+            this one check — deliberately small (`run_scan`'s own
+            per-node defaults), the same size class as reviewing one
+            file already is.
+        event_log_path: JSONL file to record this check to.
+
+    Returns:
+        ``(still_present, explanation)``. An inconclusive run — anything
+        short of a clean `COMPLETE` with a parseable verdict — reports
+        ``(True, ...)``: never silently treated as fixed just because the
+        check itself didn't finish cleanly.
+    """
+    from .agent import Agent  # local import: avoids a module cycle, as elsewhere here
+    from .models import RunStatus  # local: keeps module import order simple, as in _summarize
+
+    registry = _read_only_registry(project_root)
+    config = AgentConfig(
+        name=f"verify-{finding.id}",
+        model=model or DEFAULT_MODEL,
+        system_prompt=_VERIFY_SYSTEM_PROMPT,
+        max_steps=max_steps,
+        max_cost_usd=max_cost_usd,
+        max_wall_clock_seconds=max_wall_clock_seconds,
+        requires_approval_for=[],
+        model_override=model if router is not None else None,
+    )
+    agent = Agent(
+        config,
+        registry,
+        client=client,
+        event_log_path=event_log_path,
+        context_optimizer=context_optimizer,
+        router=router,
+    )
+
+    goal = (
+        f"Original finding {finding.id} in {finding.file} "
+        f"(around line {finding.line_range[0]}-{finding.line_range[1]}): "
+        f"{finding.description} Suggested fix was: {finding.suggested_fix} "
+        "Read the file now and decide whether this issue still exists."
+    )
+    state = agent.run(goal, run_id=f"verify-{finding.id}")
+
+    if state.status is not RunStatus.COMPLETE:
+        return True, f"Run ended as {state.status.value} before reaching a verdict."
+
+    parsed = _extract_json_object(state.final_answer)
+    if parsed is None or "still_present" not in parsed:
+        return True, "Could not parse a verdict from the model's answer."
+    return bool(parsed["still_present"]), str(parsed.get("explanation", ""))

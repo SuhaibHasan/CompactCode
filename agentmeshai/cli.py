@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
-from typing import Optional, Sequence
+from dataclasses import replace
+from pathlib import Path
+from typing import Optional, Sequence, Union
 
 from .chat_mode import (
     DEFAULT_MAX_COST_USD as CHAT_DEFAULT_MAX_COST_USD,
@@ -37,6 +40,7 @@ from .fix_mode import (
     Finding,
     FixSummary,
     PendingPatch,
+    fix_finding,
     load_findings,
     run_fix,
 )
@@ -47,7 +51,10 @@ from .scan_mode import (
     DEFAULT_MAX_FILES,
     DEFAULT_PATTERN,
     ScanSummary,
+    findings_to_json,
+    merge_findings,
     run_scan,
+    verify_finding,
 )
 from .task_mode import (
     DEFAULT_MAX_COST_USD,
@@ -401,6 +408,20 @@ def format_scan_summary(summary: ScanSummary) -> str:
     return "\n".join(lines)
 
 
+def _load_existing_findings(findings_json: str) -> list[Finding]:
+    """The report a previous scan wrote, or ``[]`` if there isn't one yet
+    (a first run) or it can't be read (corrupt/foreign JSON) — never
+    raises, since a merge target that can't be read is the same as no
+    merge target at all."""
+    path = Path(findings_json)
+    if not path.exists():
+        return []
+    try:
+        return load_findings(path)
+    except (OSError, json.JSONDecodeError, TypeError):
+        return []
+
+
 def _run_scan(args: argparse.Namespace) -> int:
     kwargs = {}
     if args.max_files is not None:
@@ -418,11 +439,19 @@ def _run_scan(args: argparse.Namespace) -> int:
         **kwargs,
     )
 
+    # A second scan against the same report merges rather than overwrites:
+    # an already-fixed finding stays fixed even if this run's model didn't
+    # happen to redetect it, and a still-open one keeps its id rather than
+    # every finding reshuffling just because the array order changed. See
+    # `merge_findings`.
+    existing = _load_existing_findings(args.findings_json)
+    merged = merge_findings(existing, summary.findings) if existing else summary.findings
+
     with open(args.findings_json, "w", encoding="utf-8") as handle:
-        handle.write(summary.to_findings_json())
+        handle.write(findings_to_json(merged))
 
     print(format_scan_summary(summary))
-    print(f"\nWrote {len(summary.findings)} finding(s) to {args.findings_json}")
+    print(f"\nWrote {len(merged)} finding(s) to {args.findings_json}")
     return 0 if summary.status == "COMPLETE" else 1
 
 
@@ -615,7 +644,9 @@ def _run_fix(args: argparse.Namespace) -> int:
 
 def _add_chat_subcommand(subparsers: "argparse._SubParsersAction") -> None:
     parser = subparsers.add_parser(
-        "chat", help="Start an interactive, persistent coding chat session."
+        "chat",
+        help="Start an interactive, persistent coding chat session "
+        "(the default when compy is run with no subcommand).",
     )
     parser.add_argument(
         "--project-root",
@@ -773,6 +804,154 @@ def _none_if_disabled(value: Optional[float]) -> Optional[float]:
     return None if value is not None and value <= 0 else value
 
 
+#: `/scan`'s report always lives here, regardless of which path was
+#: scanned — "the root of the project" the user asked about, not
+#: wherever a sub-path being scanned happens to be.
+_CHAT_REPORT_FILENAME = "findings.json"
+
+
+def _chat_scan(
+    cmd_args: list[str],
+    *,
+    project_root: str,
+    router: Optional[ModelRouter],
+    context_optimizer: Optional[ContextOptimizer],
+    model: Optional[str],
+    event_log_path: Optional[str],
+) -> str:
+    """``/scan [path]`` — same engine `compy scan` uses, merged into the
+    project's one findings.json instead of a separate `--findings-json`
+    per invocation (see `merge_findings`), since a chat session has no
+    equivalent of re-passing that flag."""
+    if len(cmd_args) > 1:
+        return "Usage: /scan [path]"
+    scan_target = cmd_args[0] if cmd_args else project_root
+
+    summary = run_scan(
+        scan_target,
+        router=router,
+        context_optimizer=context_optimizer,
+        model=model,
+        event_log_path=event_log_path,
+    )
+    report_path = Path(project_root) / _CHAT_REPORT_FILENAME
+    existing = _load_existing_findings(str(report_path))
+    merged = merge_findings(existing, summary.findings) if existing else summary.findings
+    report_path.write_text(findings_to_json(merged), encoding="utf-8")
+
+    return (
+        f"{format_scan_summary(summary)}\n\n"
+        f"Wrote {len(merged)} finding(s) total to {report_path} "
+        f"({len(existing)} previously known)."
+    )
+
+
+def _load_finding_by_id(report_path: str, finding_id: str) -> Union[Finding, str]:
+    """The finding with this id from ``report_path``, or an error string
+    (never raises) if the file can't be read or the id isn't in it —
+    both are ordinary usage mistakes from a chat prompt, not bugs."""
+    try:
+        findings = load_findings(report_path)
+    except (OSError, json.JSONDecodeError) as err:
+        return f"Could not read {report_path}: {err}"
+    matches = [f for f in findings if f.id == finding_id]
+    if not matches:
+        return f"No finding with id {finding_id!r} in {report_path}"
+    return matches[0]
+
+
+def _chat_scan_fix(
+    cmd_args: list[str],
+    *,
+    project_root: str,
+    router: Optional[ModelRouter],
+    context_optimizer: Optional[ContextOptimizer],
+    model: Optional[str],
+    event_log_path: Optional[str],
+    mcp_toolset: Optional[MCPToolset],
+    auto_approve: bool,
+) -> str:
+    """``/scan-fix <report-path> <finding-id>`` — the same engine
+    `compy fix` uses for one finding, reusing this session's own
+    interactive approval prompt rather than a separate CLI invocation.
+    On a `"fixed"` outcome, updates that finding's status in the report
+    in place; `"skipped"`/`"failed"` leave it `"open"`, since nothing
+    actually changed."""
+    if len(cmd_args) != 2:
+        return "Usage: /scan-fix <report-path> <finding-id>"
+    report_path, finding_id = cmd_args
+    finding = _load_finding_by_id(report_path, finding_id)
+    if isinstance(finding, str):
+        return finding
+
+    def _approve(finding: Finding, pending: PendingPatch) -> bool:
+        # Mirrors --auto-approve's own scope everywhere else in this CLI:
+        # only ever apply_patch, never a silent extension of trust to an
+        # untrusted MCP server's tool.
+        if auto_approve and pending.tool_name == "apply_patch":
+            return True
+        return _interactive_approve(finding, pending)
+
+    result = fix_finding(
+        finding,
+        project_root,
+        approve_fn=_approve,
+        router=router,
+        context_optimizer=context_optimizer,
+        model=model,
+        event_log_path=event_log_path,
+        mcp_toolset=mcp_toolset,
+    )
+
+    if result.outcome == "fixed":
+        findings = load_findings(report_path)
+        findings = [
+            replace(f, status="fixed") if f.id == finding_id else f for f in findings
+        ]
+        Path(report_path).write_text(findings_to_json(findings), encoding="utf-8")
+
+    return format_fix_summary(FixSummary(results=[result]))
+
+
+def _chat_scan_verify(
+    cmd_args: list[str],
+    *,
+    project_root: str,
+    router: Optional[ModelRouter],
+    context_optimizer: Optional[ContextOptimizer],
+    model: Optional[str],
+    event_log_path: Optional[str],
+) -> str:
+    """``/scan-verify <report-path> <finding-id>`` — for a finding fixed
+    by hand, outside `/scan-fix`'s own approval flow: re-checks whether
+    the issue is actually gone (`verify_finding`) and, if so, marks it
+    `"fixed"` in the report. Leaves it `"open"` (never guesses) if the
+    check is inconclusive."""
+    if len(cmd_args) != 2:
+        return "Usage: /scan-verify <report-path> <finding-id>"
+    report_path, finding_id = cmd_args
+    finding = _load_finding_by_id(report_path, finding_id)
+    if isinstance(finding, str):
+        return finding
+
+    still_present, explanation = verify_finding(
+        finding,
+        project_root,
+        router=router,
+        context_optimizer=context_optimizer,
+        model=model,
+        event_log_path=event_log_path,
+    )
+
+    if still_present:
+        return f"[{finding_id}] Still present: {explanation}\nStatus left as 'open' in {report_path}."
+
+    findings = load_findings(report_path)
+    findings = [replace(f, status="fixed") if f.id == finding_id else f for f in findings]
+    Path(report_path).write_text(findings_to_json(findings), encoding="utf-8")
+    return f"[{finding_id}] Resolved: {explanation}\nStatus updated to 'fixed' in {report_path}."
+
+
 def _run_chat(args: argparse.Namespace) -> int:
     budget_kwargs = {}
     if args.max_cost is not None:
@@ -811,12 +990,14 @@ def _run_chat(args: argparse.Namespace) -> int:
             return True
         return _interactive_chat_approve(pending)
 
+    router = _router_from_args(args)
+    context_optimizer = _optimizer_from_args(args)
     mcp_toolset = _mcp_toolset_from_args(args)
     try:
         session = ChatSession(
             args.project_root,
-            router=_router_from_args(args),
-            context_optimizer=_optimizer_from_args(args),
+            router=router,
+            context_optimizer=context_optimizer,
             model=args.model,
             auto_approve=args.auto_approve,
             event_log_path=args.event_log,
@@ -826,7 +1007,12 @@ def _run_chat(args: argparse.Namespace) -> int:
             **budget_kwargs,
         )
 
-        print("Chat session started. Type /exit to quit, /cost for running totals.")
+        print(
+            "Chat session started. Type /exit to quit, /cost for running "
+            "totals, /scan [path] to scan for issues, /scan-fix <report> "
+            "<id> to fix one, /scan-verify <report> <id> to record a "
+            "manual fix, /help to list these again."
+        )
         while True:
             try:
                 user_input = input("\nyou> ").strip()
@@ -836,10 +1022,71 @@ def _run_chat(args: argparse.Namespace) -> int:
 
             if not user_input:
                 continue
-            if user_input in ("/exit", "/quit"):
-                break
-            if user_input == "/cost":
-                print(_format_running_totals(session.summary()))
+
+            if user_input.startswith("/"):
+                try:
+                    command, *cmd_args = shlex.split(user_input)
+                except ValueError as err:
+                    print(f"Could not parse that command: {err}")
+                    continue
+
+                if command in ("/exit", "/quit"):
+                    break
+                if command == "/cost":
+                    print(_format_running_totals(session.summary()))
+                    continue
+                if command == "/help":
+                    print(
+                        "/exit, /quit — end the session\n"
+                        "/cost — running token/cost totals\n"
+                        "/scan [path] — scan for issues, merged into "
+                        f"{Path(args.project_root) / _CHAT_REPORT_FILENAME}\n"
+                        "/scan-fix <report-path> <finding-id> — propose "
+                        "and, on approval, apply that finding's fix\n"
+                        "/scan-verify <report-path> <finding-id> — check "
+                        "whether a finding you fixed by hand is actually "
+                        "resolved, and update its status if so"
+                    )
+                    continue
+                if command == "/scan":
+                    print(
+                        _chat_scan(
+                            cmd_args,
+                            project_root=args.project_root,
+                            router=router,
+                            context_optimizer=context_optimizer,
+                            model=args.model,
+                            event_log_path=args.event_log,
+                        )
+                    )
+                    continue
+                if command == "/scan-fix":
+                    print(
+                        _chat_scan_fix(
+                            cmd_args,
+                            project_root=args.project_root,
+                            router=router,
+                            context_optimizer=context_optimizer,
+                            model=args.model,
+                            event_log_path=args.event_log,
+                            mcp_toolset=mcp_toolset,
+                            auto_approve=args.auto_approve,
+                        )
+                    )
+                    continue
+                if command == "/scan-verify":
+                    print(
+                        _chat_scan_verify(
+                            cmd_args,
+                            project_root=args.project_root,
+                            router=router,
+                            context_optimizer=context_optimizer,
+                            model=args.model,
+                            event_log_path=args.event_log,
+                        )
+                    )
+                    continue
+                print(f"Unknown command: {command!r}. Type /help for the list.")
                 continue
 
             stream_state["started"] = False
@@ -866,8 +1113,27 @@ def _run_chat(args: argparse.Namespace) -> int:
             mcp_toolset.close()
 
 
+#: Every real subcommand name — used only to decide whether a bare
+#: ``compy`` invocation (no subcommand at all) should default to `chat`,
+#: not to validate input (argparse itself rejects an unknown one).
+_KNOWN_COMMANDS = {"do", "scan", "fix", "chat"}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Entry point installed as the ``agent`` console script."""
+    """Entry point installed as the ``compy`` console script.
+
+    A bare ``compy`` (or ``compy`` followed only by flags, no
+    subcommand) defaults to ``compy chat`` — the interactive session is
+    the primary, discoverable surface; ``do``/``scan``/``fix`` stay
+    available as their own subcommands for scripting, and as `/scan`,
+    `/scan-fix`, `/scan-verify` from inside chat itself (see `_run_chat`).
+    """
+    argv = list(argv if argv is not None else sys.argv[1:])
+    if argv and (argv[0] in _KNOWN_COMMANDS or argv[0] in ("-h", "--help")):
+        pass  # an explicit subcommand, or top-level --help: leave as given
+    else:
+        argv = ["chat", *argv]
+
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "do":

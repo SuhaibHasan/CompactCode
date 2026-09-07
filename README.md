@@ -16,8 +16,17 @@ on all three — `compy do "<task>"` (single-agent), `compy scan [path]`
 (a persistent, multi-turn REPL) — are what's here so far. This completes
 the full build sequence; see [Build sequence](#build-sequence) below.
 
+Running `compy` with no subcommand at all is the primary, interactive
+surface — it's exactly `compy chat`. `scan`/`fix` are also reachable from
+inside that same session as `/scan [path]`, `/scan-fix <report> <id>`,
+and `/scan-verify <report> <id>` (a finding fixed by hand instead, that
+this recheck can confirm and mark resolved) — see
+[`docs/chat-mode.md`](docs/chat-mode.md#slash-commands). `do`/`scan`/`fix`
+remain their own subcommands too, for scripting.
+
 ```bash
 pip install -e ".[dev]"
+compy   # starts an interactive chat session in the current directory
 compy do "Add a docstring to the parse_config function" --project-root ./myproject
 ```
 
@@ -103,7 +112,11 @@ given run configures a `ContextOptimizer`.
   prompted not to touch anything else), Python-assigned finding ids so
   `findings.json` is always internally consistent, and compression
   stats reported first and prominently — this is the highest-token-
-  volume mode in the repo.
+  volume mode in the repo. Re-running a scan against an existing report
+  merges into it (`merge_findings`) instead of overwriting it: an
+  already-`"fixed"` finding stays fixed even if this run's model doesn't
+  redetect it, a still-`"open"` one keeps its id with refreshed content,
+  and only a genuinely new finding gets a new one.
   → [`docs/scan-mode.md`](docs/scan-mode.md)
 - **Fix mode** — `compy fix <finding-id>` / `compy fix --all --file <path>`:
   reads a scan finding, proposes exactly one patch through the same
@@ -114,17 +127,24 @@ given run configures a `ContextOptimizer`.
   both `failed`, distinctly explained) is computed from the run's own
   events, not the model's self-report.
   → [`docs/fix-mode.md`](docs/fix-mode.md)
-- **Chat mode** — `compy chat`: a persistent, multi-turn REPL built on two
-  new `Agent` methods (`run_turn`/`resume_turn`) that hold the conversation
-  in a live, in-memory message list instead of `run`/`resume`'s
-  one-run-at-a-time, reconstruct-from-events model — so a later turn can
-  refer back to an earlier one. File edits still pause on the same
-  approval gate fix mode uses (a real prompt before every `apply_patch` by
-  default, `--auto-approve` to skip it for the whole session), token-by-
-  token streaming of each answer by default (`--no-stream` to disable),
-  running token/cost totals after every turn, `/cost` on demand, session-
-  wide budget ceilings on top of the per-turn ones, and a session summary
+- **Chat mode** — `compy chat` (also `compy` with no subcommand at all):
+  a persistent, multi-turn REPL built on two new `Agent` methods
+  (`run_turn`/`resume_turn`) that hold the conversation in a live,
+  in-memory message list instead of `run`/`resume`'s one-run-at-a-time,
+  reconstruct-from-events model — so a later turn can refer back to an
+  earlier one. File edits still pause on the same approval gate fix mode
+  uses (a real prompt before every `apply_patch` by default,
+  `--auto-approve` to skip it for the whole session), token-by-token
+  streaming of each answer by default (`--no-stream` to disable), running
+  token/cost totals after every turn, `/cost` on demand, session-wide
+  budget ceilings on top of the per-turn ones, and a session summary
   (turns, files touched, tokens, cost, duration, any hit budget) on exit.
+  Slash commands bring scan mode and fix mode in without leaving the
+  session: `/scan [path]` (merged into `findings.json` rather than
+  overwriting it — see `merge_findings`), `/scan-fix <report> <id>` (the
+  same `fix_finding` engine, this session's own approval prompt), and
+  `/scan-verify <report> <id>` (recheck a finding you fixed by hand, and
+  mark it resolved if it actually is).
   → [`docs/chat-mode.md`](docs/chat-mode.md)
 - **MCP integration** — `--mcp-config <file>` on `compy do`, `compy fix`,
   and `compy chat`: connects external
@@ -334,6 +354,18 @@ Known and deliberate, so you can judge whether this fits:
 - **`compy chat --auto-approve` is the same trade-off as `compy fix --yes`**
   — a real escape hatch, not a safe default, and it applies for the whole
   session rather than one call.
+- **A chat-mode slash command's result never joins the ongoing
+  conversation.** `/scan`, `/scan-fix`, and `/scan-verify` print to the
+  terminal and update `findings.json` on disk, but nothing about them is
+  added to the session's own message history — a later turn has no idea
+  a scan ran or a finding got fixed unless you say so yourself.
+- **`merge_findings`' cross-run matching is a similarity heuristic, not
+  a guarantee** — same file, similar-enough description
+  (`rapidfuzz.fuzz.token_set_ratio`) counts as "the same finding
+  recurring." There's no stable content hash or line-level tracking
+  underneath it, so a false merge or a spurious new id is possible in
+  principle, especially across two independently-worded findings for
+  genuinely different issues in the same file.
 - **MCP integration is wired into `compy do`, `compy fix`, and
   `compy chat`** — not `compy scan`, whose nodes are deliberately
   read-only by construction. Task mode's resolution policy is blanket,

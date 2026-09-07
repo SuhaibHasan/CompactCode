@@ -1,13 +1,17 @@
 # Chat mode — `agentmeshai.chat_mode`
 
-`compy chat` — an interactive, persistent REPL. Unlike every other mode in
-this repository, this is not one run to completion: it is
-[`agent.md`](agent.md)'s single-agent loop wrapped in a session that keeps
-the conversation going across turns, so a later turn can refer back to an
-earlier one ("what did I just ask you to do?") the same way a real chat
-does. File edits still go through the framework's own approval gate
-([`guardrails.md`](guardrails.md)) — a real prompt before every
-`apply_patch`, by default.
+`compy chat` — an interactive, persistent REPL, and the default surface:
+running `compy` with no subcommand at all is exactly `compy chat` (see
+`agentmeshai.cli.main`'s own docstring) — `do`/`scan`/`fix` remain their
+own subcommands for scripting, and are also reachable from inside a chat
+session as `/scan`, `/scan-fix`, `/scan-verify` (see
+[Slash commands](#slash-commands) below). Unlike every other mode in this
+repository, this is not one run to completion: it is [`agent.md`](agent.md)'s
+single-agent loop wrapped in a session that keeps the conversation going
+across turns, so a later turn can refer back to an earlier one ("what did I
+just ask you to do?") the same way a real chat does. File edits still go
+through the framework's own approval gate ([`guardrails.md`](guardrails.md))
+— a real prompt before every `apply_patch`, by default.
 
 ## Why this needed new `Agent` methods
 
@@ -33,7 +37,9 @@ compy chat --project-root ./myproject
 ```
 
 ```
-Chat session started. Type /exit to quit, /cost for running totals.
+Chat session started. Type /exit to quit, /cost for running totals,
+/scan [path] to scan for issues, /scan-fix <report> <id> to fix one,
+/scan-verify <report> <id> to record a manual fix, /help to list these again.
 
 you> What's in config.py?
 assistant> It contains a single load() function that reads settings from a JSON file.
@@ -137,6 +143,41 @@ whether the session ran zero turns or many. When a session-wide ceiling
 was hit, the summary also carries a `Budget: EXCEEDED — ...` line naming
 which one and its values at the breach.
 
+## Slash commands
+
+Anything typed starting with `/` is a command, resolved entirely by the
+CLI layer (`agentmeshai.cli._run_chat`) — never sent to the model as a
+chat message, including one it doesn't recognize (reported as `Unknown
+command`, not silently forwarded). `/exit`/`/quit`/`/cost` are the
+original three; these three wrap `scan_mode`/`fix_mode` the same way the
+`compy scan`/`compy fix` subcommands do, just from inside an existing
+session instead of a separate invocation:
+
+- **`/scan [path]`** — runs `run_scan` (default: this session's own
+  `--project-root`), then merges the result into
+  `<project-root>/findings.json` rather than overwriting it —
+  `merge_findings` ([`scan-mode.md`](scan-mode.md#merge_findings)) keeps
+  a finding's id and `"fixed"` status stable across repeated scans,
+  additive rather than a blind replace.
+- **`/scan-fix <report-path> <finding-id>`** — the same `fix_finding`
+  engine `compy fix` uses for one finding, reusing this session's own
+  interactive approval prompt (and `--auto-approve`'s same apply_patch-only
+  scope) rather than a separate CLI invocation. A `"fixed"` outcome marks
+  that finding `"fixed"` in the report, in place; `"skipped"`/`"failed"`
+  leave it `"open"`, since nothing actually changed.
+- **`/scan-verify <report-path> <finding-id>`** — for a finding fixed by
+  hand, outside `/scan-fix`'s own flow: re-checks whether the issue is
+  actually gone (`scan_mode.verify_finding`) and marks it `"fixed"` in the
+  report if so — left `"open"` if the issue is still there, or the check
+  itself was inconclusive (never guessed).
+
+Each of the three prints its own result directly to the terminal; none of
+it becomes part of `session.messages`, so a later ordinary chat turn
+doesn't automatically "know" a scan ran or a finding was fixed unless you
+mention it yourself — a real (documented, not yet closed) gap, not an
+oversight, in the same spirit as [Known limitations](#known-limitations)
+below.
+
 ## Streaming
 
 `compy chat` prints each turn's answer as it arrives by default, rather
@@ -225,9 +266,11 @@ default, through the same `PendingChatApproval`/`approve_fn` mechanism
 `apply_patch` already pauses on — generalized here to show a tool name
 and its raw arguments for anything that isn't `apply_patch` specifically,
 since there's no diff to render. See [`mcp.md`](mcp.md) for the full
-picture: settings file shape, the trust model, why this is chat-mode-only
-for now, and the sync/async bridge that makes it work in a framework
-that's otherwise synchronous end to end.
+picture: settings file shape, the trust model (also wired into `compy do`
+and `compy fix` — the `/scan-fix` slash command above reuses `compy
+fix`'s own engine, an already-connected toolset included), and the
+sync/async bridge that makes it work in a framework that's otherwise
+synchronous end to end.
 
 ## Known limitations
 
@@ -256,3 +299,15 @@ that's otherwise synchronous end to end.
 - **History held in memory only, unless `--event-log` is given.** Nothing
   about a chat session is recorded to disk by default; closing the process
   loses the conversation.
+- **A slash command's result never joins the ongoing conversation.**
+  `/scan`, `/scan-fix`, and `/scan-verify` print directly to the
+  terminal and update `findings.json` on disk, but nothing about them is
+  added to `session.messages` — a later chat turn has no idea a scan ran
+  or a finding got fixed unless you say so yourself. Folding a command's
+  result into the session's own history (so a later turn could say "fix
+  the critical one from that scan") is real, undone follow-up work, not
+  a limitation of the underlying engines.
+- **`/scan [path]` always writes its report to
+  `<project-root>/findings.json`**, never to wherever `path` itself is —
+  scanning a subdirectory doesn't get its own report file. Matches "the
+  root of the project" rather than "the root of whatever was scanned."
