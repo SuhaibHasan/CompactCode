@@ -9,6 +9,9 @@ from typing import Any, Optional
 
 import pytest
 
+import anthropic
+import httpx2
+
 from agentmeshai.agent import Agent, DEFAULT_MAX_ITERATIONS
 from agentmeshai.event_log import (
     EventLog,
@@ -98,7 +101,13 @@ class FakeMessages:
             raise AssertionError(
                 "The agent made more model calls than the test canned."
             )
-        return self._responses.pop(0)
+        next_item = self._responses.pop(0)
+        if isinstance(next_item, BaseException):
+            # Canning an exception simulates a failed call (rate limit,
+            # 5xx, connection error) for retry tests, without a real
+            # network round trip.
+            raise next_item
+        return next_item
 
 
 class FakeClient:
@@ -1290,3 +1299,156 @@ def test_resume_turn_raises_if_messages_do_not_match_the_paused_turn() -> None:
 
     with pytest.raises(ValueError, match="does not end in the assistant turn"):
         agent.resume_turn([], paused, approved=True)
+
+
+# ---------------------------------------------------------------------------
+# Model-call retry
+# ---------------------------------------------------------------------------
+
+_FAKE_REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+
+
+def _status_error(cls: type, status_code: int, message: str = "failed") -> Exception:
+    return cls(message, response=httpx2.Response(status_code, request=_FAKE_REQUEST), body=None)
+
+
+def test_retryable_error_is_retried_and_the_run_completes() -> None:
+    sleeps: list[float] = []
+    client = FakeClient(
+        [
+            _status_error(anthropic.RateLimitError, 429),
+            FakeResponse([text_block("done")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(), make_registry(), client=client, sleep_fn=sleeps.append
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+    assert state.final_answer == "done"
+    assert len(client.messages.calls) == 2  # the failed attempt, then the retry
+    assert sleeps == [0.5]  # DEFAULT_LLM_BACKOFF_BASE_SECONDS * 2**0
+    assert event_types(state) == [
+        EventType.AGENT_START,
+        EventType.LLM_CALL,  # request -- logged once, before any retry
+        EventType.LLM_CALL_RETRY,
+        EventType.LLM_CALL,  # response -- from the retry that succeeded
+        EventType.AGENT_COMPLETE,
+    ]
+    retry_event = state.events[2]
+    assert retry_event.payload["attempt"] == 1
+    assert retry_event.payload["max_attempts"] == 3  # llm_max_retries=2 default
+    assert "RateLimitError" in retry_event.payload["error"]
+
+
+def test_retryable_error_backoff_doubles_each_attempt() -> None:
+    sleeps: list[float] = []
+    client = FakeClient(
+        [
+            _status_error(anthropic.InternalServerError, 500),
+            _status_error(anthropic.ServiceUnavailableError, 503),
+            FakeResponse([text_block("done")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(), make_registry(), client=client, sleep_fn=sleeps.append
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+    assert sleeps == [0.5, 1.0]
+
+
+def test_retries_exhausted_ends_the_run_failed() -> None:
+    sleeps: list[float] = []
+    client = FakeClient(
+        [
+            _status_error(anthropic.RateLimitError, 429),
+            _status_error(anthropic.RateLimitError, 429),
+            _status_error(anthropic.RateLimitError, 429),
+        ]
+    )
+    agent = Agent(
+        make_config(), make_registry(), client=client, sleep_fn=sleeps.append
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.FAILED
+    assert len(client.messages.calls) == 3  # 1 attempt + 2 retries, all failed
+    assert sleeps == [0.5, 1.0]  # no sleep after the final, non-retried failure
+    assert state.events[-1].type is EventType.AGENT_ERROR
+    assert "RateLimitError" in state.events[-1].payload["error"]
+
+
+def test_non_retryable_error_is_not_retried() -> None:
+    sleeps: list[float] = []
+    client = FakeClient([_status_error(anthropic.BadRequestError, 400)])
+    agent = Agent(
+        make_config(), make_registry(), client=client, sleep_fn=sleeps.append
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.FAILED
+    assert len(client.messages.calls) == 1  # never retried
+    assert sleeps == []
+    assert EventType.LLM_CALL_RETRY not in event_types(state)
+    assert state.events[-1].type is EventType.AGENT_ERROR
+
+
+def test_connection_error_is_retried() -> None:
+    sleeps: list[float] = []
+    client = FakeClient(
+        [
+            anthropic.APIConnectionError(request=_FAKE_REQUEST),
+            FakeResponse([text_block("done")], "end_turn"),
+        ]
+    )
+    agent = Agent(
+        make_config(), make_registry(), client=client, sleep_fn=sleeps.append
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.COMPLETE
+    assert sleeps == [0.5]
+
+
+def test_llm_max_retries_is_configurable() -> None:
+    sleeps: list[float] = []
+    client = FakeClient(
+        [
+            _status_error(anthropic.RateLimitError, 429),
+            _status_error(anthropic.RateLimitError, 429),
+        ]
+    )
+    agent = Agent(
+        make_config(),
+        make_registry(),
+        client=client,
+        sleep_fn=sleeps.append,
+        llm_max_retries=0,
+    )
+
+    state = agent.run("goal")
+
+    assert state.status is RunStatus.FAILED
+    assert len(client.messages.calls) == 1  # zero retries means one attempt total
+    assert sleeps == []
+
+
+def test_replay_never_retries(tmp_path) -> None:
+    """Replay serves recorded responses; there's nothing transient to retry."""
+    path, original = recorded_run(tmp_path)
+
+    # No canned responses: a replay that made any real call (retried or not)
+    # would fail loudly here.
+    agent = Agent(make_config(), make_registry(), client=FakeClient([]))
+    replayed = agent.run("find agents", replay_from=path)
+
+    assert replayed.status is original.status is RunStatus.COMPLETE
+    assert EventType.LLM_CALL_RETRY not in event_types(replayed)

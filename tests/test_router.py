@@ -52,7 +52,10 @@ class FakeAdapter:
         self.calls.append(kwargs)
         if not self._responses:
             raise AssertionError("The router made more calls than the test canned.")
-        return self._responses.pop(0)
+        next_item = self._responses.pop(0)
+        if isinstance(next_item, BaseException):
+            raise next_item
+        return next_item
 
 
 class PoisonAdapter:
@@ -593,6 +596,74 @@ def test_agent_with_router_uses_it_instead_of_its_own_client() -> None:
     assert state.final_answer == "Found it."
     assert len(adapter.calls) == 2
     assert poison_client.messages.calls == []
+
+
+def test_agent_retries_a_transient_error_through_the_router() -> None:
+    """The retry loop wraps `router.call(...)` exactly like the direct path."""
+    import anthropic
+    import httpx2
+
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    adapter = FakeAdapter(
+        [
+            anthropic.RateLimitError(
+                "rate limited",
+                response=httpx2.Response(429, request=request),
+                body=None,
+            ),
+            canonical("Found it.", model="claude-sonnet-5"),
+        ]
+    )
+    router = ModelRouter(
+        settings_with(anthropic=ProviderSettings(name="anthropic")),
+        adapter_factories={"anthropic": lambda p: adapter},
+    )
+    sleeps: list[float] = []
+    agent = Agent(
+        make_config(),
+        make_registry(),
+        client=FakeClient([]),
+        router=router,
+        sleep_fn=sleeps.append,
+    )
+
+    state = agent.run("find agents")
+
+    assert state.status is RunStatus.COMPLETE
+    assert len(adapter.calls) == 2
+    assert sleeps == [0.5]
+
+
+def test_router_refusal_is_never_retried() -> None:
+    """A ProviderOptInRequiredError is a refusal, not a transient failure."""
+    router = ModelRouter(
+        settings_with(
+            deepseek=ProviderSettings(
+                name="deepseek",
+                api_key_env="DEEPSEEK_KEY",
+                requires_opt_in=True,
+                opt_in_env="ALLOW_DEEPSEEK",
+            )
+        ),
+        adapter_factories={"deepseek": lambda p: PoisonAdapter()},
+        env={},
+    )
+    config = make_config()
+    config.model_override = "deepseek-chat"
+    sleeps: list[float] = []
+    agent = Agent(
+        config,
+        make_registry(),
+        client=FakeClient([]),
+        router=router,
+        sleep_fn=sleeps.append,
+    )
+
+    state = agent.run("hello")
+
+    assert state.status is RunStatus.FAILED
+    assert sleeps == []  # never even attempted a backoff sleep
+    assert EventType.LLM_CALL_RETRY not in [e.type for e in state.events]
 
 
 def test_agent_manual_override_via_model_override_field() -> None:

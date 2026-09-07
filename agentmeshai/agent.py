@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.error
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,7 +67,13 @@ from .registry import (
     requires_approval,
 )
 
-__all__ = ["Agent", "DEFAULT_MAX_ITERATIONS", "DEFAULT_MAX_TOKENS"]
+__all__ = [
+    "Agent",
+    "DEFAULT_LLM_BACKOFF_BASE_SECONDS",
+    "DEFAULT_LLM_MAX_RETRIES",
+    "DEFAULT_MAX_ITERATIONS",
+    "DEFAULT_MAX_TOKENS",
+]
 
 #: Output ceiling for a single model call. Comfortably below the threshold
 #: where a non-streaming request risks an HTTP timeout.
@@ -76,6 +83,14 @@ DEFAULT_MAX_TOKENS = 16_000
 #: A config with every ceiling set to ``None`` would otherwise loop forever
 #: against a model that keeps asking for tools.
 DEFAULT_MAX_ITERATIONS = 50
+
+#: Retries after a model call's first attempt, for a transient failure —
+#: mirrors `SafeToolExecutor`'s own default for tool calls.
+DEFAULT_LLM_MAX_RETRIES = 2
+
+#: First backoff delay for a retried model call; each further retry
+#: doubles it — mirrors `SafeToolExecutor.backoff_base_seconds`'s default.
+DEFAULT_LLM_BACKOFF_BASE_SECONDS = 0.5
 
 
 class Agent:
@@ -107,6 +122,8 @@ class Agent:
         router: Optional[ModelRouter] = None,
         time_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
+        llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES,
+        llm_backoff_base_seconds: float = DEFAULT_LLM_BACKOFF_BASE_SECONDS,
     ) -> None:
         """Build an agent.
 
@@ -148,7 +165,21 @@ class Agent:
                 default (or ``config.model_override``, to force a specific
                 model for this run) decides instead.
             time_fn: Monotonic clock, injectable for tests.
-            sleep_fn: Sleep used for tool retry backoff, injectable for tests.
+            sleep_fn: Sleep used for tool and model-call retry backoff,
+                injectable for tests.
+            llm_max_retries: Retries after a model call's first attempt,
+                for a failure judged transient (rate limits, 5xx server
+                errors, connection/timeout errors) — the same category
+                `SafeToolExecutor` already retries tool calls for, applied
+                to the model call itself. A misconfiguration (bad request,
+                missing credentials, a router refusal) is never retried,
+                since retrying it would only fail the same way, more
+                slowly. Each retry is logged as `LLM_CALL_RETRY` before
+                sleeping `llm_backoff_base_seconds * 2**attempt`. Never
+                consulted during replay — a replayed run serves recorded
+                responses and has nothing transient to retry.
+            llm_backoff_base_seconds: First backoff delay for a retried
+                model call; each further retry doubles it.
         """
         self.config = config
         self.registry = tool_registry
@@ -170,6 +201,8 @@ class Agent:
         self.approval_manager = approval_manager
         self.context_optimizer = context_optimizer
         self.router = router
+        self.llm_max_retries = llm_max_retries
+        self.llm_backoff_base_seconds = llm_backoff_base_seconds
 
         self._client = client
         self._time_fn = time_fn
@@ -571,23 +604,32 @@ class Agent:
         if replay is not None:
             # Replay never touches a router either: the recorded response
             # is served back as-is, regardless of which provider or model
-            # originally produced it.
+            # originally produced it. Nothing here is transient, so it
+            # never goes through _call_with_retry.
             response = replay.get_recorded_response(
                 EventType.LLM_CALL, input_hash
             )
         elif self.router is not None:
-            response = self.router.call(
-                model=effective_model,
-                max_tokens=self.max_tokens,
-                system=request_system,
-                messages=request_messages,
-                tools=tools if tools else None,
-                run_id=state.run_id,
-                extra=self.extra_request_params,
+            response = self._call_with_retry(
+                lambda: self.router.call(
+                    model=effective_model,
+                    max_tokens=self.max_tokens,
+                    system=request_system,
+                    messages=request_messages,
+                    tools=tools if tools else None,
+                    run_id=state.run_id,
+                    extra=self.extra_request_params,
+                ),
+                log,
+                state.run_id,
             )
         else:
-            response = normalize_anthropic_response(
-                self.client.messages.create(**request)
+            response = self._call_with_retry(
+                lambda: normalize_anthropic_response(
+                    self.client.messages.create(**request)
+                ),
+                log,
+                state.run_id,
             )
 
         usage = response.get("usage") or {}
@@ -610,6 +652,46 @@ class Agent:
         # its own spend even when the log is shared.
         state.total_cost_usd += response_event.payload.get("cost_usd", 0.0)
         return response
+
+    def _call_with_retry(
+        self,
+        make_call: Callable[[], dict[str, Any]],
+        log: EventLog,
+        run_id: str,
+    ) -> dict[str, Any]:
+        """Issue a model call, retrying a transient failure with backoff.
+
+        Only a failure :func:`_is_retryable_llm_error` judges transient is
+        retried; anything else — a bad request, missing credentials, a
+        router refusal like ``ProviderOptInRequiredError`` — propagates on
+        the first attempt, exactly as it would with no retry logic at all.
+        Exhausting every retry also propagates, to be caught by the same
+        outer handler that turns any other unexpected exception into
+        ``AGENT_ERROR`` / ``FAILED``.
+        """
+        attempts = max(0, self.llm_max_retries) + 1
+        for attempt in range(attempts):
+            try:
+                return make_call()
+            except Exception as exc:  # noqa: BLE001 - re-raised below when it should be
+                if attempt == attempts - 1 or not _is_retryable_llm_error(exc):
+                    raise
+                delay = self.llm_backoff_base_seconds * (2**attempt)
+                self._log(
+                    log,
+                    EventType.LLM_CALL_RETRY,
+                    {
+                        "attempt": attempt + 1,
+                        "max_attempts": attempts,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "delay_seconds": delay,
+                    },
+                    run_id=run_id,
+                )
+                self._sleep_fn(delay)
+        raise AssertionError(  # pragma: no cover - loop always returns or raises
+            "unreachable: _call_with_retry's loop must return or raise"
+        )
 
     # -- tools -------------------------------------------------------------
 
@@ -1265,6 +1347,41 @@ class Agent:
 # Response normalization now lives in .router (normalize_anthropic_response,
 # imported above): every provider adapter targets that same canonical
 # shape, so it belongs where the other adapters do, not duplicated here.
+
+
+def _is_retryable_llm_error(exc: BaseException) -> bool:
+    """Report whether a model-call failure is worth retrying.
+
+    Transient: rate limits, 5xx server errors, and connection/timeout
+    errors — from the Anthropic SDK directly (the non-routed path) or from
+    the router's `OpenAICompatibleAdapter`, which makes its HTTP call with
+    the standard library rather than the SDK. A misconfiguration (a bad
+    request, missing/invalid credentials, a router refusal such as
+    `ProviderOptInRequiredError`) is never retried — retrying it would
+    only fail the same way, `llm_max_retries` times slower.
+
+    Anthropic's own `RetryableError` is an explicit opt-in marker some
+    error paths raise specifically to request a retry; anything else is
+    judged by status code, the same way the SDK's own built-in retry
+    policy does.
+    """
+    try:
+        import anthropic
+    except ImportError:  # pragma: no cover - anthropic is a hard dependency
+        anthropic = None
+
+    if anthropic is not None:
+        if isinstance(exc, (anthropic.APIConnectionError, anthropic.RetryableError)):
+            return True
+        if isinstance(exc, anthropic.APIStatusError):
+            return exc.status_code == 429 or exc.status_code >= 500
+
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 429 or exc.code >= 500
+    if isinstance(exc, urllib.error.URLError):
+        return True
+
+    return False
 
 
 def _text_of(response: dict[str, Any]) -> str:

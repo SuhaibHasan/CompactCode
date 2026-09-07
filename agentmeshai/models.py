@@ -53,6 +53,7 @@ class EventType(Enum):
     """The kinds of events that can appear in a run's event log."""
 
     LLM_CALL = "LLM_CALL"
+    LLM_CALL_RETRY = "LLM_CALL_RETRY"
     TOOL_CALL = "TOOL_CALL"
     TOOL_RESULT = "TOOL_RESULT"
     CONTEXT_COMPRESSION = "CONTEXT_COMPRESSION"

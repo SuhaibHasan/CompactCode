@@ -53,6 +53,7 @@ def test_tool_result_failure() -> None:
 def test_event_type_members() -> None:
     expected = {
         "LLM_CALL",
+        "LLM_CALL_RETRY",
         "TOOL_CALL",
         "TOOL_RESULT",
         "CONTEXT_COMPRESSION",

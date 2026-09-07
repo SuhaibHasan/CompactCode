@@ -188,10 +188,13 @@ Known and deliberate, so you can judge whether this fits:
   (`tests/test_integration.py`, opt-in via `AGENTMESHAI_INTEGRATION=1`) are
   the only ones that make real calls. Everything else runs against a fake
   client.
-- **No framework-level retries on model calls.** The SDK itself retries
-  `429`/`5xx`/connection errors twice by default; once those are exhausted
-  the whole run ends `FAILED` with no `SafeToolExecutor`-style retry+backoff
-  layer of its own. Tool calls get that treatment, model calls don't.
+- **Model calls now retry transient failures** (rate limits, 5xx, connection/
+  timeout errors) with exponential backoff, `SafeToolExecutor`-style,
+  logged per attempt as `LLM_CALL_RETRY` — configurable via `Agent`'s
+  `llm_max_retries`/`llm_backoff_base_seconds`. A misconfiguration (bad
+  request, missing credentials, a router refusal) is never retried, and
+  once retries are exhausted the run still ends `FAILED` exactly as
+  before. See [`docs/agent.md`](docs/agent.md).
 - **No streaming**, so a single call is bounded by the non-streaming
   timeout.
 - **Approvals are in-memory.** `ApprovalManager` does not survive a

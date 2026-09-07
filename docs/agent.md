@@ -33,6 +33,8 @@ agent = Agent(
     max_iterations=50,           # DEFAULT_MAX_ITERATIONS — see below
     extra_request_params=None,   # merged into every request; opt into `thinking`, etc. here
     approval_manager=None,       # shared ApprovalManager, if you have one
+    llm_max_retries=2,           # DEFAULT_LLM_MAX_RETRIES — see below
+    llm_backoff_base_seconds=0.5,  # DEFAULT_LLM_BACKOFF_BASE_SECONDS
 )
 ```
 
@@ -50,6 +52,29 @@ on every iteration, so a config with every ceiling unset still terminates
 against a model that keeps requesting tools. If it trips, the run ends the
 same way a budget breach does: `status=BUDGET_EXCEEDED`, with
 `event.payload["limit"] == "iterations"`.
+
+### Transient model-call failures are retried; misconfigurations aren't
+
+A rate limit (429), a 5xx server error, or a connection/timeout error from
+either the direct Anthropic path or the router's `OpenAICompatibleAdapter`
+is retried up to `llm_max_retries` times (default 2), sleeping
+`llm_backoff_base_seconds * 2**attempt` between attempts — the same
+category `SafeToolExecutor` already retries tool calls for, applied to
+the model call itself. Each retry is logged as its own `LLM_CALL_RETRY`
+event, between the request's `LLM_CALL` and whichever `LLM_CALL` response
+finally answers it, so a recording shows exactly how many attempts a call
+took.
+
+A bad request, missing/invalid credentials, or a router refusal (e.g.
+`ProviderOptInRequiredError`) is never retried — none of those change on
+a second attempt, so retrying would only fail the same way, `llm_max_retries`
+times slower. Exhausting every retry propagates exactly like any other
+unexpected exception: caught by `run()`'s own outer handler and recorded
+as `AGENT_ERROR` → `FAILED`, never silently swallowed.
+
+Replay never retries — a replayed run serves recorded responses via
+`ReplayLog`, and there is nothing transient about reading a JSONL file to
+retry in the first place.
 
 ## `run()`
 
