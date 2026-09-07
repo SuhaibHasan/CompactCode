@@ -669,3 +669,89 @@ def test_deny_then_pause_again_then_resume_keeps_every_tool_result() -> None:
     assert tool_results == ["tu_1", "tu_2"]  # the denied one is present
     assert request[2]["content"][0]["is_error"] is True  # tu_1 was denied
     assert calls == [("send_email", "b@example.com")]  # only tu_2 ran
+
+
+# ---------------------------------------------------------------------------
+# ApprovalManager: SQLite persistence
+# ---------------------------------------------------------------------------
+
+
+def test_without_db_path_nothing_survives_a_new_manager_instance(tmp_path) -> None:
+    """The default (no db_path) is exactly the old, in-memory-only behavior."""
+    first = ApprovalManager()
+    first.request("run-1", "evt-1", "send_email", {"to": "a"})
+
+    second = ApprovalManager()  # a fresh, unrelated manager
+
+    assert second.list_pending() == []
+
+
+def test_pending_request_survives_a_new_manager_on_the_same_db(tmp_path) -> None:
+    db_path = tmp_path / "approvals.sqlite3"
+    first = ApprovalManager(db_path=db_path)
+    first.request("run-1", "evt-1", "send_email", {"to": "a@example.com"}, agent_name="bot")
+    first.close()
+
+    second = ApprovalManager(db_path=db_path)  # a fresh instance, same file
+
+    pending = second.get("run-1", "evt-1")
+    assert pending is not None
+    assert pending.is_pending
+    assert pending.tool_name == "send_email"
+    assert pending.params == {"to": "a@example.com"}
+    assert pending.agent_name == "bot"
+    assert second.list_pending() == [pending]
+
+
+def test_resolved_decision_survives_a_new_manager_on_the_same_db(tmp_path) -> None:
+    db_path = tmp_path / "approvals.sqlite3"
+    first = ApprovalManager(db_path=db_path)
+    first.request("run-1", "evt-1", "send_email", {"to": "a"})
+    first.resolve("run-1", "evt-1", approved=True, resolver_note="looks fine")
+    first.close()
+
+    second = ApprovalManager(db_path=db_path)
+
+    request = second.get("run-1", "evt-1")
+    assert request.approved is True
+    assert request.resolver_note == "looks fine"
+    assert request.resolved_at is not None
+    assert second.list_pending() == []  # already resolved, not still pending
+
+
+def test_a_second_process_can_resolve_what_the_first_requested(tmp_path) -> None:
+    """The scenario db_path exists for: a restart, or a separate resolver."""
+    db_path = tmp_path / "approvals.sqlite3"
+    requester = ApprovalManager(db_path=db_path)
+    requester.request("run-1", "evt-1", "delete_file", {"path": "/tmp/x"})
+    requester.close()
+
+    resolver = ApprovalManager(db_path=db_path)
+    event = resolver.resolve("run-1", "evt-1", approved=False, resolver_note="too risky")
+    resolver.close()
+
+    assert event.type is EventType.APPROVAL_DENIED
+
+    reloaded = ApprovalManager(db_path=db_path)
+    assert reloaded.get("run-1", "evt-1").approved is False
+    assert reloaded.get("run-1", "evt-1").resolver_note == "too risky"
+
+
+def test_db_path_creates_missing_parent_directories(tmp_path) -> None:
+    db_path = tmp_path / "nested" / "dir" / "approvals.sqlite3"
+
+    manager = ApprovalManager(db_path=db_path)
+    manager.request("run-1", "evt-1", "send_email", {"to": "a"})
+
+    assert db_path.exists()
+
+
+def test_close_is_a_no_op_without_db_path() -> None:
+    ApprovalManager().close()  # must not raise
+    ApprovalManager().close()  # calling it twice must not raise either
+
+
+def test_close_is_idempotent_with_db_path(tmp_path) -> None:
+    manager = ApprovalManager(db_path=tmp_path / "approvals.sqlite3")
+    manager.close()
+    manager.close()  # must not raise

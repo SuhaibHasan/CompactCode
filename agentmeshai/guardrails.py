@@ -13,11 +13,15 @@ programmatically. Use :meth:`GuardrailError.to_payload` to get that dict.
 
 from __future__ import annotations
 
+import json
+import sqlite3
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
-from .event_log import EventLog
+from .event_log import EventLog, PathLike
 from .models import Event, EventType, ToolResult
 
 # Single source of truth for "does this outcome mean a human must approve
@@ -439,22 +443,151 @@ class PendingApproval:
 class ApprovalManager:
     """Tracks tool calls paused for human sign-off, across runs.
 
-    Requests are held in a plain dict keyed by ``(run_id, event_id)``.
-    That is deliberately the simplest thing that works for a single
-    process: a production deployment would back this with a database or a
-    queue, so approvals survive a restart and can be resolved by a
-    different process than the one that paused.
+    Requests are held in a plain dict keyed by ``(run_id, event_id)`` —
+    fast, and sufficient for a manager that lives and dies with a single
+    process. Pass ``db_path`` to back that dict with a SQLite file instead:
+    every :meth:`request` and :meth:`resolve` is written through to it, and
+    a manager constructed later (a restarted process, or a second one
+    pointed at the same file) loads every row — pending and resolved
+    alike — back on construction, so a pause survives a restart and can be
+    resolved by a process other than the one that recorded it. Without
+    ``db_path`` (the default), nothing changes from before this existed:
+    an in-memory-only manager that does not survive its process.
     """
 
-    def __init__(self, log: Optional[EventLog] = None) -> None:
+    def __init__(
+        self,
+        log: Optional[EventLog] = None,
+        *,
+        db_path: Optional[PathLike] = None,
+    ) -> None:
         """Create a manager.
 
         Args:
             log: Default event log to record decisions to. Runs each have
                 their own log, so :meth:`resolve` also takes one per call.
+            db_path: SQLite file to persist every request and decision to.
+                Omitted (the default) keeps this manager in-memory only,
+                exactly as before persistence existed. The file (and its
+                parent directories) is created on first use if it does not
+                already exist; an existing one's rows are loaded
+                immediately, before this constructor returns.
         """
         self.log = log
+        self.db_path = Path(db_path) if db_path is not None else None
         self._pending: dict[tuple[str, str], PendingApproval] = {}
+        self._lock = threading.Lock()
+        self._conn: Optional[sqlite3.Connection] = (
+            self._open_db() if self.db_path is not None else None
+        )
+        if self._conn is not None:
+            self._load_from_db()
+
+    # -- persistence ---------------------------------------------------
+
+    def _open_db(self) -> sqlite3.Connection:
+        assert self.db_path is not None
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # check_same_thread=False: Orchestrator shares one ApprovalManager
+        # across concurrently-running nodes' threads; self._lock is what
+        # actually serializes access to the connection.
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS approvals (
+                run_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                params TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                requested_at TEXT NOT NULL,
+                approved INTEGER,
+                resolver_note TEXT NOT NULL,
+                resolved_at TEXT,
+                PRIMARY KEY (run_id, event_id)
+            )
+            """
+        )
+        conn.commit()
+        return conn
+
+    def _load_from_db(self) -> None:
+        """Populate `_pending` from every row already on disk."""
+        assert self._conn is not None
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT run_id, event_id, tool_name, params, agent_name, "
+                "requested_at, approved, resolver_note, resolved_at "
+                "FROM approvals"
+            ).fetchall()
+        for (
+            run_id,
+            event_id,
+            tool_name,
+            params,
+            agent_name,
+            requested_at,
+            approved,
+            resolver_note,
+            resolved_at,
+        ) in rows:
+            self._pending[(run_id, event_id)] = PendingApproval(
+                run_id=run_id,
+                event_id=event_id,
+                tool_name=tool_name,
+                params=json.loads(params),
+                agent_name=agent_name,
+                requested_at=datetime.fromisoformat(requested_at),
+                approved=None if approved is None else bool(approved),
+                resolver_note=resolver_note,
+                resolved_at=(
+                    None if resolved_at is None else datetime.fromisoformat(resolved_at)
+                ),
+            )
+
+    def _persist(self, pending: PendingApproval) -> None:
+        """Write one request's current state to disk, insert or update."""
+        if self._conn is None:
+            return
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO approvals (
+                    run_id, event_id, tool_name, params, agent_name,
+                    requested_at, approved, resolver_note, resolved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id, event_id) DO UPDATE SET
+                    approved=excluded.approved,
+                    resolver_note=excluded.resolver_note,
+                    resolved_at=excluded.resolved_at
+                """,
+                (
+                    pending.run_id,
+                    pending.event_id,
+                    pending.tool_name,
+                    json.dumps(pending.params, default=str),
+                    pending.agent_name,
+                    pending.requested_at.isoformat(),
+                    None if pending.approved is None else int(pending.approved),
+                    pending.resolver_note,
+                    (
+                        None
+                        if pending.resolved_at is None
+                        else pending.resolved_at.isoformat()
+                    ),
+                ),
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        """Close the SQLite connection, if this manager has one.
+
+        A no-op for a manager built without `db_path`. Safe to call more
+        than once.
+        """
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
 
     def request(
         self,
@@ -485,6 +618,7 @@ class ApprovalManager:
             agent_name=agent_name,
         )
         self._pending[(run_id, event_id)] = pending
+        self._persist(pending)
         return pending
 
     def get(self, run_id: str, event_id: str) -> Optional[PendingApproval]:
@@ -561,6 +695,7 @@ class ApprovalManager:
         request.approved = approved
         request.resolver_note = resolver_note
         request.resolved_at = datetime.now(timezone.utc)
+        self._persist(request)
 
         event = Event(
             type=(

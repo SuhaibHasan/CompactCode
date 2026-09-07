@@ -203,8 +203,18 @@ Known and deliberate, so you can judge whether this fits:
   it silently does nothing once a router is configured — no
   `ProviderAdapter` has a streaming counterpart to `.call()`. A
   non-streaming call is still bounded by the non-streaming timeout.
-- **Approvals are in-memory.** `ApprovalManager` does not survive a
-  restart; production wants a database or queue behind it.
+- **`ApprovalManager` is in-memory by default, but can now persist.**
+  Pass `db_path` to back it with a SQLite file: every request and
+  decision is written through, and a manager constructed later (a
+  restarted process, or a separate one resolving what the first
+  requested) loads every row back before its constructor returns. Still
+  one SQLite file, not a distributed queue — fine for one reviewer or a
+  small team, not a substitute for a message queue at real concurrency.
+  See [`docs/guardrails.md`](docs/guardrails.md#persisting-across-a-restart-db_path).
+  (No CLI command in this repo constructs an `ApprovalManager` yet —
+  `agent chat`/`agent fix` resolve approvals synchronously in-process via
+  `Agent.resume()`/`resume_turn()` directly; this is a library-level
+  capability for an async approval workflow built on top.)
 - **Budget ceilings bound new work, not work in flight.** A concurrent wave
   can overshoot by up to the cost of the calls already running.
 - **No async.** Concurrency is threads.

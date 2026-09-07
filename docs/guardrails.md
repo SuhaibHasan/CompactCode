@@ -108,7 +108,7 @@ queue rather than polling individual agents:
 from agentmeshai.guardrails import ApprovalManager
 
 manager = ApprovalManager()  # in-memory dict, keyed by (run_id, event_id) —
-                              # production wants a database or queue behind this
+                              # lost when the process exits; see below to persist it
 
 manager.request(run_id, event_id, tool_name, params, agent_name="researcher")
 manager.list_pending()            # every unresolved request, across all runs
@@ -129,3 +129,30 @@ trail.
 **same instance** to every agent in a multi-agent run so one queue covers
 the whole orchestration (see
 [`orchestrator.md`](orchestrator.md#approval-gating-across-nodes)).
+
+#### Persisting across a restart: `db_path`
+
+```python
+manager = ApprovalManager(db_path="approvals.sqlite3")
+```
+
+Every `request()` and `resolve()` call is written through to the SQLite
+file as it happens; constructing a *new* `ApprovalManager` against the
+same `db_path` — a restarted process, or a second one resolving what the
+first requested — loads every row (pending and resolved alike) back
+before the constructor returns, so `list_pending()`/`get()` see them
+immediately. Without `db_path` (the default), nothing changes from
+before this existed: a manager that lives and dies with its process.
+
+This is a real capability now, not just a documented gap — a production
+deployment that needs approvals to survive past one process no longer
+has to build its own store on top; `db_path` is a working, if minimal,
+one. It is still one SQLite file, not a distributed queue: fine for one
+reviewer or a small team polling `list_pending()`, not a substitute for
+a message queue at real concurrency. `check_same_thread=False` plus the
+manager's own internal lock is what makes it safe for `Orchestrator`'s
+concurrent node threads to share one `ApprovalManager` backed by one
+`db_path`, exactly as they already share an in-memory one.
+
+Call `manager.close()` when you are done with a `db_path`-backed manager
+(a no-op, safe to call more than once, on one built without `db_path`).
