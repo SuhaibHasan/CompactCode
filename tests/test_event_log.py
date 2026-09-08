@@ -645,6 +645,18 @@ def test_cost_tracker_raises_for_an_unknown_model() -> None:
         tracker.add_call("some-other-llm", 100, 100)
 
 
+def test_cost_tracker_prices_gemini_and_groq_llama_models() -> None:
+    tracker = CostTracker()
+    # Gemini 3.1 Pro: $2.00 / 1M input, $12.00 / 1M output.
+    assert tracker.estimate("gemini-3.1-pro-preview", 1_000_000, 1_000_000) == pytest.approx(
+        2.00 + 12.00
+    )
+    # Groq-hosted Llama 4 Scout: $0.11 / 1M input, $0.34 / 1M output.
+    assert tracker.estimate(
+        "llama-4-scout-17b-16e-instruct", 1_000_000, 1_000_000
+    ) == pytest.approx(0.11 + 0.34)
+
+
 def test_cost_tracker_supports_custom_pricing() -> None:
     tracker = CostTracker()
     tracker.set_pricing("my-model", input_price=1e-6, output_price=2e-6)

@@ -157,6 +157,28 @@ DEFAULT_PRICING: dict[str, dict[str, float]] = {
         "input": _per_token(0.55),
         "output": _per_token(2.19),
     },
+    "gemini-3.1-pro-preview": {
+        "input": _per_token(2.00),
+        "output": _per_token(12.00),
+    },
+    "gemini-3.7-flash": {
+        "input": _per_token(0.75),
+        "output": _per_token(3.75),
+    },
+    # Groq-hosted Llama, the router's default "llama-" host now that
+    # Meta's own Llama API is retired (see docs/router.md). Groq moved
+    # this specific model to enterprise-only pricing in August 2026;
+    # this is its last known public per-token rate, kept so cost
+    # estimation doesn't simply crash for it — update if/when it's
+    # public again, or drop it if it never is.
+    "llama-3.3-70b-versatile": {
+        "input": _per_token(0.59),
+        "output": _per_token(0.79),
+    },
+    "llama-4-scout-17b-16e-instruct": {
+        "input": _per_token(0.11),
+        "output": _per_token(0.34),
+    },
 }
 
 

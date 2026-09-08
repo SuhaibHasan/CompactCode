@@ -107,9 +107,15 @@ given run configures a `ContextOptimizer`.
   a per-run manual override, and a hard refusal (never a silent fallback)
   for any provider marked as needing an explicit opt-in — DeepSeek in the
   example settings, but the mechanism applies to any non-US-hosted
-  provider. Thin, uniform provider adapters (Anthropic; an OpenAI-
-  compatible one real-world OpenAI and DeepSeek both fit) mean the agent
-  loop never knows which provider actually answered a call.
+  provider. Anthropic, OpenAI, DeepSeek, Gemini (via its own OpenAI-
+  compatibility endpoint), and Groq (the default host for Llama models,
+  now that Meta's own Llama API is retired) are named built-ins, but
+  naming one is a convenience, not a requirement: **any other provider
+  that sets `base_url` in its settings — Together AI, Fireworks,
+  DeepInfra, a self-hosted vLLM/Ollama endpoint, any OpenAI-wire-
+  compatible host — works from settings alone, no code change.** Thin,
+  uniform provider adapters mean the agent loop never knows which
+  provider actually answered a call.
   → [`docs/router.md`](docs/router.md)
 - **Task mode** — the `compy do "<task>"` CLI command: a sane default
   per-task budget (overridable via flags), Step 1's tools wired through
@@ -341,12 +347,15 @@ Known and deliberate, so you can judge whether this fits:
   only the router's own default and `AgentConfig.model_override` decide
   the model. Easy to miss if a caller expects `config.model` to still
   matter once routing is turned on; see [`docs/router.md`](docs/router.md).
-- **`event_log.DEFAULT_PRICING`'s OpenAI/DeepSeek entries are approximate
-  public list prices, not verified against either provider's current
-  pricing page.** Added so task mode's cost estimate doesn't simply crash
-  (`UnknownModelError`) the first time a router is pointed at one of
-  those models; a model routed to that isn't in this table still does
-  raise rather than silently reporting a wrong cost.
+- **`event_log.DEFAULT_PRICING`'s OpenAI/DeepSeek/Gemini/Groq entries are
+  approximate public list prices, not verified against any of those
+  providers' current pricing pages** (one Groq entry, `llama-3.3-70b-
+  versatile`, is a last-known rate for a model Groq moved to
+  enterprise-only pricing in August 2026). Added so task mode's cost
+  estimate doesn't simply crash (`UnknownModelError`) the first time a
+  router is pointed at one of those models; a model routed to that isn't
+  in this table still does raise rather than silently reporting a wrong
+  cost.
 - **`compy do` defaults `--optimize` to on** — a CLI-level product
   default, not a change to the framework's own neutrality (`Agent`'s own
   `context_optimizer` constructor argument still defaults to `None`/off).

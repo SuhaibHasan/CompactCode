@@ -25,6 +25,18 @@ a different provider instead. Every provider's API key is read from an
 environment variable named in settings; the key itself is never logged,
 and no provider is even constructed (let alone called) until it is
 actually needed.
+
+**Any OpenAI-wire-compatible host works from settings alone, with no new
+adapter to write.** :data:`DEFAULT_ADAPTER_FACTORIES` names five
+providers as a convenience (``anthropic``, ``openai``, ``deepseek``,
+``gemini``, ``groq``) — but a provider entry under any other name that
+sets ``base_url`` gets an :class:`OpenAICompatibleAdapter` automatically,
+the same one those five (other than ``anthropic``) already use. Together
+AI, Fireworks, DeepInfra, OpenRouter, a self-hosted vLLM/Ollama endpoint
+— anything speaking the OpenAI chat-completions wire format — is a
+settings-file entry, not a code change. A provider needing a genuinely
+different wire format (a native, non-OpenAI-shaped API) still needs its
+own adapter, registered via ``adapter_factories``.
 """
 
 from __future__ import annotations
@@ -111,8 +123,10 @@ class ProviderSettings:
 
     Attributes:
         name: Provider identifier (e.g. ``"anthropic"``, ``"openai"``,
-            ``"deepseek"``). Matches the key it's stored under in
-            :attr:`RouterSettings.providers`.
+            ``"deepseek"``, ``"gemini"``, ``"groq"``, or any other name —
+            see :class:`ModelRouter`'s generic OpenAI-compatible fallback
+            for a name with no built-in adapter factory). Matches the key
+            it's stored under in :attr:`RouterSettings.providers`.
         enabled: Whether this provider may be routed to at all. A provider
             absent from settings and one present-but-disabled are both
             refusals, but a disabled provider gives a clearer error.
@@ -213,12 +227,22 @@ class RouterSettings:
 
 #: Model-name prefix to provider name. Checked after
 #: :attr:`RouterSettings.model_provider_overrides`, in insertion order.
+#:
+#: ``"llama-"`` defaults to ``"groq"`` because Meta itself no longer hosts
+#: a Llama API to route to (retired July 2026) — Groq is the fastest,
+#: cheapest well-known third-party host as of this writing, not the only
+#: option. Point ``model_provider_overrides`` at a different provider name
+#: (Together AI, Fireworks, DeepInfra, ...) to use another host instead;
+#: see :mod:`agentmeshai.router`'s own module docstring for how little
+#: that takes.
 DEFAULT_PROVIDER_PREFIXES: dict[str, str] = {
     "claude-": "anthropic",
     "gpt-": "openai",
     "o1-": "openai",
     "o3-": "openai",
     "deepseek-": "deepseek",
+    "gemini-": "gemini",
+    "llama-": "groq",
 }
 
 
@@ -706,7 +730,12 @@ class OpenAICompatibleAdapter:
 # --------------------------------------------------------------------------
 
 #: Default factory per built-in provider name. A caller can add to or
-#: override this via :class:`ModelRouter`'s ``adapter_factories``.
+#: override this via :class:`ModelRouter`'s ``adapter_factories``. Every
+#: entry but ``anthropic`` is an :class:`OpenAICompatibleAdapter` — these
+#: providers are named here purely for a working default ``base_url`` and
+#: :data:`DEFAULT_PROVIDER_PREFIXES` entry; naming one isn't required to
+#: use it (see :class:`ModelRouter`'s fallback for any other provider name
+#: that sets ``base_url``).
 DEFAULT_ADAPTER_FACTORIES: dict[str, Callable[[ProviderSettings], ProviderAdapter]] = {
     "anthropic": lambda p: AnthropicAdapter(api_key_env=p.api_key_env),
     "openai": lambda p: OpenAICompatibleAdapter(
@@ -715,6 +744,14 @@ DEFAULT_ADAPTER_FACTORIES: dict[str, Callable[[ProviderSettings], ProviderAdapte
     ),
     "deepseek": lambda p: OpenAICompatibleAdapter(
         base_url=p.base_url or "https://api.deepseek.com/v1",
+        api_key_env=p.api_key_env,
+    ),
+    "gemini": lambda p: OpenAICompatibleAdapter(
+        base_url=p.base_url or "https://generativelanguage.googleapis.com/v1beta/openai",
+        api_key_env=p.api_key_env,
+    ),
+    "groq": lambda p: OpenAICompatibleAdapter(
+        base_url=p.base_url or "https://api.groq.com/openai/v1",
         api_key_env=p.api_key_env,
     ),
 }
@@ -879,11 +916,38 @@ class ModelRouter:
         if provider.name not in self._adapters:
             factory = self._adapter_factories.get(provider.name)
             if factory is None:
-                raise ProviderNotConfiguredError(
-                    f"No adapter registered for provider {provider.name!r}."
-                )
+                factory = self._generic_openai_compatible_factory(provider)
             self._adapters[provider.name] = factory(provider)
         return self._adapters[provider.name]
+
+    def _generic_openai_compatible_factory(
+        self, provider: ProviderSettings
+    ) -> Callable[[ProviderSettings], ProviderAdapter]:
+        """Fallback for a provider name with no registered adapter factory.
+
+        Any provider is presumed to speak the OpenAI chat-completions wire
+        format if its settings give a ``base_url`` to send that wire
+        format to — the same assumption ``openai``/``deepseek``/``gemini``/
+        ``groq``'s own default factories make, just for a provider this
+        router wasn't told about by name in advance. Together AI,
+        Fireworks, DeepInfra, a self-hosted vLLM/Ollama endpoint, or any
+        future OpenAI-compatible host all work this way, from settings
+        alone. Only a provider with no ``base_url`` at all is a genuine
+        "never heard of it" case — raised, not guessed at, since there's
+        nothing here to build any adapter from.
+        """
+        if provider.base_url is None:
+            raise ProviderNotConfiguredError(
+                f"No adapter registered for provider {provider.name!r}, and "
+                f"no base_url set to fall back to a generic OpenAI-"
+                f"compatible adapter. Either set base_url in this "
+                f"provider's settings (for any OpenAI-wire-compatible "
+                f"host), or pass a ModelRouter(adapter_factories={{...}}) "
+                f"entry for a provider with a different wire format."
+            )
+        return lambda p: OpenAICompatibleAdapter(
+            base_url=p.base_url, api_key_env=p.api_key_env
+        )
 
     def _log_metrics(self, run_id: str, model: str, provider_name: str) -> None:
         """Append one JSON line recording which model/provider handled a call."""

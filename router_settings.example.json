@@ -14,7 +14,21 @@
       "requires_opt_in": true,
       "opt_in_env": "AGENTMESHAI_ALLOW_DEEPSEEK",
       "hosting_notice": "DeepSeek hosts inference outside the US; opting in means accepting that data residency before any call is made."
+    },
+    "gemini": {
+      "api_key_env": "GEMINI_API_KEY",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai"
+    },
+    "groq": {
+      "api_key_env": "GROQ_API_KEY",
+      "base_url": "https://api.groq.com/openai/v1"
+    },
+    "together": {
+      "api_key_env": "TOGETHER_API_KEY",
+      "base_url": "https://api.together.xyz/v1"
     }
   },
-  "model_provider_overrides": {}
+  "model_provider_overrides": {
+    "meta-llama/Llama-3.3-70B-Instruct-Turbo": "together"
+  }
 }

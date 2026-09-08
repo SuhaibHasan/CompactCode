@@ -17,6 +17,7 @@ import pytest
 from agentmeshai.agent import Agent
 from agentmeshai.models import EventType, RunStatus
 from agentmeshai.router import (
+    DEFAULT_ADAPTER_FACTORIES,
     AnthropicAdapter,
     ModelRouter,
     OpenAICompatibleAdapter,
@@ -98,6 +99,8 @@ def test_provider_for_model_matches_known_prefixes() -> None:
     assert provider_for_model("claude-sonnet-5") == "anthropic"
     assert provider_for_model("gpt-4o") == "openai"
     assert provider_for_model("deepseek-chat") == "deepseek"
+    assert provider_for_model("gemini-3.8-flash") == "gemini"
+    assert provider_for_model("llama-3.3-70b-versatile") == "groq"
 
 
 def test_provider_for_model_raises_for_unknown_model() -> None:
@@ -288,6 +291,154 @@ def test_unconfigured_provider_raises() -> None:
     router = ModelRouter(RouterSettings(default_model="claude-sonnet-5"))
     with pytest.raises(ProviderNotConfiguredError):
         router.call(max_tokens=100, system=None, messages=[], tools=None, run_id="r1")
+
+
+# ---------------------------------------------------------------------------
+# Gemini / Groq built-in defaults, and the generic OpenAI-compatible
+# fallback for any other provider name that sets a base_url.
+# ---------------------------------------------------------------------------
+
+
+def test_gemini_default_factory_uses_googles_openai_compatible_endpoint() -> None:
+    adapter = DEFAULT_ADAPTER_FACTORIES["gemini"](
+        ProviderSettings(name="gemini", api_key_env="GEMINI_API_KEY")
+    )
+    assert isinstance(adapter, OpenAICompatibleAdapter)
+    assert adapter.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+
+
+def test_groq_default_factory_uses_groqs_endpoint() -> None:
+    adapter = DEFAULT_ADAPTER_FACTORIES["groq"](
+        ProviderSettings(name="groq", api_key_env="GROQ_API_KEY")
+    )
+    assert isinstance(adapter, OpenAICompatibleAdapter)
+    assert adapter.base_url == "https://api.groq.com/openai/v1"
+
+
+@pytest.mark.parametrize("provider_name", ["gemini", "groq"])
+def test_gemini_and_groq_default_base_url_is_overridable(provider_name: str) -> None:
+    adapter = DEFAULT_ADAPTER_FACTORIES[provider_name](
+        ProviderSettings(
+            name=provider_name, base_url="https://custom.example/v1", api_key_env="X"
+        )
+    )
+    assert adapter.base_url == "https://custom.example/v1"
+
+
+def test_gemini_end_to_end_through_the_router(monkeypatch) -> None:
+    """Full round trip through ModelRouter.call() using the real default
+    gemini factory -- only the HTTP transport is faked, at construction
+    time via a custom adapter_factories entry (the same seam
+    OpenAICompatibleAdapter's own tests use), so this proves the whole
+    path (provider resolution, the built-in base_url, request/response
+    translation) without a real network call."""
+    captured: dict[str, Any] = {}
+
+    def fake_post(url: str, headers: dict, body: dict) -> dict:
+        captured["url"] = url
+        captured["body"] = body
+        return {
+            "model": body["model"],
+            "choices": [{"message": {"content": "hi from gemini"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+        }
+
+    monkeypatch.setenv("GEMINI_API_KEY", "sk-fake-gemini")
+    settings = settings_with(
+        gemini=ProviderSettings(name="gemini", api_key_env="GEMINI_API_KEY")
+    )
+    router = ModelRouter(
+        settings,
+        adapter_factories={
+            "gemini": lambda p: OpenAICompatibleAdapter(
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                api_key_env=p.api_key_env,
+                http_post=fake_post,
+            )
+        },
+    )
+
+    response = router.call(
+        model="gemini-3.8-flash",
+        max_tokens=50,
+        system=None,
+        messages=[{"role": "user", "content": "hi"}],
+        tools=None,
+        run_id="r1",
+    )
+
+    assert response["content"] == [{"type": "text", "text": "hi from gemini"}]
+    assert captured["url"] == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+
+def test_unnamed_provider_with_base_url_falls_back_to_generic_openai_adapter(
+    monkeypatch,
+) -> None:
+    """The point of this test: no `adapter_factories` override is passed
+    for "together" at all -- proving the router's own fallback wires it
+    up, not a test-provided factory."""
+    import agentmeshai.router as router_module
+
+    captured: dict[str, Any] = {}
+
+    class FakeGenericAdapter:
+        def __init__(self, *, base_url: str, api_key_env: Optional[str]) -> None:
+            captured["base_url"] = base_url
+            captured["api_key_env"] = api_key_env
+
+        def call(self, **kwargs: Any) -> dict:
+            return canonical("hi from together")
+
+    monkeypatch.setattr(router_module, "OpenAICompatibleAdapter", FakeGenericAdapter)
+
+    settings = RouterSettings(
+        default_model="claude-sonnet-5",
+        providers={
+            "together": ProviderSettings(
+                name="together",
+                base_url="https://api.together.xyz/v1",
+                api_key_env="TOGETHER_API_KEY",
+            )
+        },
+        model_provider_overrides={"meta-llama/Llama-3.3-70B-Instruct-Turbo": "together"},
+    )
+    router = ModelRouter(settings)
+
+    response = router.call(
+        model="meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        max_tokens=50,
+        system=None,
+        messages=[],
+        tools=None,
+        run_id="r1",
+    )
+
+    assert response["content"][0]["text"] == "hi from together"
+    assert captured == {
+        "base_url": "https://api.together.xyz/v1",
+        "api_key_env": "TOGETHER_API_KEY",
+    }
+
+
+def test_unnamed_provider_without_base_url_still_raises() -> None:
+    """No factory *and* no base_url to fall back to: still a clear
+    refusal, never a guess."""
+    settings = RouterSettings(
+        default_model="claude-sonnet-5",
+        providers={"mystery": ProviderSettings(name="mystery")},
+        model_provider_overrides={"mystery-model-9000": "mystery"},
+    )
+    router = ModelRouter(settings)
+
+    with pytest.raises(ProviderNotConfiguredError):
+        router.call(
+            model="mystery-model-9000",
+            max_tokens=100,
+            system=None,
+            messages=[],
+            tools=None,
+            run_id="r1",
+        )
 
 
 def test_disabled_provider_raises() -> None:

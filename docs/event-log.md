@@ -88,9 +88,11 @@ into the file it was loaded from.
 ## Cost tracking
 
 `CostTracker` carries a per-token pricing table, seeded from
-`DEFAULT_PRICING` (Opus 5, Opus 4.8, Sonnet 5, Sonnet 4.6, Haiku 4.5 — edit
-or extend it, it's a plain dict of `{"input": ..., "output": ...}` per-token
-prices):
+`DEFAULT_PRICING` (Opus 5, Opus 4.8, Sonnet 5, Sonnet 4.6, Haiku 4.5, plus
+approximate entries for the non-Anthropic models a `ModelRouter`
+(`agentmeshai.router`) may route to — GPT-4o, DeepSeek, Gemini, and
+Groq-hosted Llama — edit or extend it, it's a plain dict of
+`{"input": ..., "output": ...}` per-token prices):
 
 ```python
 from agentmeshai.event_log import CostTracker
