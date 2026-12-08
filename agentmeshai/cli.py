@@ -65,6 +65,7 @@ from .task_mode import (
     DEFAULT_MAX_COST_USD,
     DEFAULT_MAX_STEPS,
     DEFAULT_MAX_WALL_CLOCK_SECONDS,
+    PendingPlan,
     TaskSummary,
     run_task,
 )
@@ -240,11 +241,20 @@ def _add_do_subcommand(subparsers: "argparse._SubParsersAction") -> None:
         "--yes",
         action="store_true",
         help="Auto-approve every gated call this run makes -- an "
-        "untrusted MCP server's tool (see --mcp-config), or git_push/"
-        "open_pull_request if this project is a git repository. The "
-        "only things task mode ever gates, since it runs unattended. "
-        "Off by default: with no human to ask, a gated call is denied "
-        "and the model is told why, rather than left unresolved.",
+        "untrusted MCP server's tool (see --mcp-config), git_push/"
+        "open_pull_request if this project is a git repository, or (with "
+        "--plan) the proposed plan itself. The only things task mode "
+        "ever gates, since it runs unattended. Off by default: with no "
+        "human to ask, a gated call is denied and the model is told why, "
+        "rather than left unresolved.",
+    )
+    parser.add_argument(
+        "--plan",
+        action="store_true",
+        help="Propose a plan first (a read-only exploration call), show "
+        "it, and only run the task if it's approved -- see --yes to "
+        "approve without prompting, for unattended use. Off by default: "
+        "task mode plans and executes in one continuous loop, as before.",
     )
     _add_command_confinement_arg(parser)
     _add_router_and_optimizer_args(parser)
@@ -258,6 +268,10 @@ def format_summary(summary: TaskSummary) -> str:
             "Budget limit reached before the task finished — stopped "
             "here rather than continuing past it."
         )
+    if summary.plan is not None:
+        lines.append("")
+        lines.append(f"Plan: {summary.plan.summary}")
+        lines.extend(f"  {i + 1}. {step}" for i, step in enumerate(summary.plan.steps))
     if summary.final_answer:
         lines.append("")
         lines.append(summary.final_answer)
@@ -289,6 +303,20 @@ def format_summary(summary: TaskSummary) -> str:
     return "\n".join(lines)
 
 
+def _interactive_approve_plan(
+    pending: PendingPlan, *, read_line: Callable[[str], str] = input
+) -> bool:
+    """The real approval gate for `--plan`'s one run-level confirmation
+    — a decision about whether a second agent run should even start, the
+    same shape `--open-pr`'s `_interactive_approve_pr` already has."""
+    print(f"\n--- Proposed plan for: {pending.goal} ---")
+    print(pending.summary)
+    for i, step in enumerate(pending.steps):
+        print(f"  {i + 1}. {step}")
+    answer = read_line("Proceed with this plan? [y/N]: ").strip().lower()
+    return answer in ("y", "yes")
+
+
 def _run_do(args: argparse.Namespace) -> int:
     budget_kwargs = {}
     if args.max_cost is not None:
@@ -310,6 +338,12 @@ def _run_do(args: argparse.Namespace) -> int:
             confine_command_paths=args.confine_command_paths,
             mcp_toolset=mcp_toolset,
             auto_approve_gated_calls=args.yes,
+            plan=args.plan,
+            plan_approve_fn=(
+                (lambda pending: True if args.yes else _interactive_approve_plan(pending))
+                if args.plan
+                else None
+            ),
             **budget_kwargs,
         )
         print(format_summary(summary))

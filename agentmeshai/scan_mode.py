@@ -28,12 +28,11 @@ from typing import Any, Callable, Optional, Union
 from .context_compression import ContextOptimizer
 from .event_log import EventLog
 from .guardrails import BudgetGuard
-from .models import AgentConfig, ToolSchema
+from .models import AgentConfig
 from .orchestrator import Orchestrator, TaskNode
 from .registry import ToolRegistry
 from .router import ModelRouter
-from .tools.filesystem import FileEditingTools
-from .tools.search import register_search_tools
+from .tools import register_read_only_tools
 
 __all__ = [
     "DEFAULT_MAX_COST_USD",
@@ -258,31 +257,7 @@ def _read_only_registry(project_root: Union[str, Path]) -> ToolRegistry:
     that reason: neither can mutate the filesystem any more than read_file
     can."""
     registry = ToolRegistry()
-    tools = FileEditingTools(project_root)
-    registry.register(
-        ToolSchema(
-            name="read_file",
-            description=(
-                "Read a file's content, optionally restricted to a line range."
-            ),
-            params={
-                "path": {
-                    "type": "string",
-                    "description": "Path to the file, relative to the project root.",
-                },
-                "line_range": {
-                    "type": "array",
-                    "items": {"type": "integer"},
-                    "description": (
-                        "Optional [start, end], 1-indexed and inclusive."
-                    ),
-                },
-            },
-            required=["path"],
-        ),
-        tools.read_file,
-    )
-    register_search_tools(registry, project_root)
+    register_read_only_tools(registry, project_root)
     return registry
 
 

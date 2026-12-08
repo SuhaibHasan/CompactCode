@@ -122,7 +122,11 @@ given run configures a `ContextOptimizer`.
   Step 2's optimizer and Step 3's router, and a completion summary —
   files changed, commands run and their exit codes, tokens used, and an
   estimated cost. A hit budget is reported plainly, never silently
-  exceeded or dressed up as success.
+  exceeded or dressed up as success. `--plan` splits planning from
+  execution: a read-only exploration call proposes a plan first, a
+  human approves or rejects it (nothing runs on rejection), and only
+  then does the existing execution loop run — seeded with the approved
+  plan as context, not a rigid script it must follow.
   → [`docs/task-mode.md`](docs/task-mode.md)
 - **Scan mode** — the `compy scan [path]` CLI command: a hand-wired
   scan/aggregate/report task graph over `Orchestrator` (not the
@@ -401,6 +405,15 @@ Known and deliberate, so you can judge whether this fits:
   invocation — there's no mid-run equivalent of `compy chat`'s live
   system-prompt rebuild for a one-shot run. See
   [`docs/memory.md`](docs/memory.md#known-limitations).
+- **`compy do --plan` has no CLI flag for its own budget, no chat-mode
+  equivalent, and no "edit the plan" — approve or reject only.** The
+  planning call's small, fixed budget ($0.50 / 10 steps / 120 seconds)
+  can be too little for a genuinely large project to explore; there's
+  no `/plan` slash command in `compy chat` (same scope boundary
+  `--open-pr` drew against `/scan-fix`); and redirecting a rejected plan
+  means asking again, not amending it in place — the same shape every
+  other approval gate in this codebase has. See
+  [`docs/task-mode.md`](docs/task-mode.md#known-limitations).
 - **`run_turn`/`resume_turn` (chat mode's engine) support no replay.**
   There is no `replay_from` for either — a chat session's later turns
   aren't a fixed, reproducible script the way a `run()`'s single goal is,

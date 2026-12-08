@@ -101,6 +101,16 @@ fit its "cannot modify anything" invariant exactly. `web_fetch` (below)
 is not registered there, despite being read-only too — a deliberate
 scope boundary, not an oversight; see its own section.
 
+### `register_read_only_tools(registry, project_root)`
+
+The shared helper behind that: registers exactly `read_file`/`glob_files`/
+`search_text` — never `write_file`/`apply_patch`/`run_command` — on an
+otherwise-empty registry. `scan_mode._read_only_registry` is a two-line
+wrapper over this, and so is [`compy do --plan`](task-mode.md#planning---plan)'s
+read-only planning phase: anywhere an agent needs to explore a project
+without being able to change it, this is the one implementation both
+reuse rather than each registering the same three tools by hand.
+
 ## `run_command(cmd, timeout=None)`
 
 Runs a command with its working directory sandboxed to the project root,

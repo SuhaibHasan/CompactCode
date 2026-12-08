@@ -13,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional, Union
 
+from ..models import ToolSchema
 from ..registry import ToolRegistry
 from .filesystem import (
     FileEditingTools,
@@ -56,6 +57,7 @@ __all__ = [
     "register_file_editing_tools",
     "register_git_tools",
     "register_image_tools",
+    "register_read_only_tools",
     "register_search_tools",
     "register_web_tools",
 ]
@@ -134,3 +136,59 @@ def register_default_tools(
         registry, project_root, replace=replace, mutating=git_mutating
     )
     return files, shell, search, web, image, git
+
+
+def register_read_only_tools(
+    registry: ToolRegistry,
+    project_root: Union[str, Path],
+    *,
+    search_max_results: int = 200,
+) -> FileEditingTools:
+    """Register only ``read_file``, ``glob_files``, and ``search_text`` —
+    never ``write_file``/``apply_patch``/``run_command``, structurally,
+    not just by instruction.
+
+    Shared by `compy scan`'s read-only review nodes
+    (:func:`~agentmeshai.scan_mode._read_only_registry`, a thin wrapper
+    over this) and `compy do --plan`'s read-only planning phase
+    (:mod:`agentmeshai.task_mode`) — anywhere an agent needs to explore a
+    project without being able to change it.
+
+    Args:
+        registry: Registry to register into.
+        project_root: Directory `read_file`/`glob_files`/`search_text` are
+            sandboxed to.
+        search_max_results: Passed through to `glob_files`/`search_text`
+            as `SearchTools`'s `max_results`.
+
+    Returns:
+        The `FileEditingTools` instance backing `read_file`, in case a
+        caller wants to invoke it directly without going through the
+        registry.
+    """
+    files = FileEditingTools(project_root)
+    registry.register(
+        ToolSchema(
+            name="read_file",
+            description=(
+                "Read a file's content, optionally restricted to a line range."
+            ),
+            params={
+                "path": {
+                    "type": "string",
+                    "description": "Path to the file, relative to the project root.",
+                },
+                "line_range": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": (
+                        "Optional [start, end], 1-indexed and inclusive."
+                    ),
+                },
+            },
+            required=["path"],
+        ),
+        files.read_file,
+    )
+    register_search_tools(registry, project_root, max_results=search_max_results)
+    return files

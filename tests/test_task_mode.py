@@ -12,9 +12,11 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 from agentmeshai.cli import build_parser, format_summary, main
 from agentmeshai.models import RunStatus
-from agentmeshai.task_mode import TaskSummary, run_task
+from agentmeshai.task_mode import DEFAULT_PLAN_MAX_STEPS, PendingPlan, TaskSummary, run_task
 from tests.test_agent import FakeClient, FakeResponse, text_block, tool_use_block
 from tests.test_tools import make_diff
 
@@ -360,3 +362,296 @@ def test_run_task_without_compy_md_sends_the_plain_system_prompt(tmp_path) -> No
     run_task("do nothing", project, client=client)
 
     assert "Project memory" not in client.messages.calls[0]["system"]
+
+
+# ---------------------------------------------------------------------------
+# `plan=True` / `compy do --plan`
+# ---------------------------------------------------------------------------
+
+
+class _RepeatingReadClient:
+    """A model that just keeps reading the same file forever -- for
+    exercising the planning phase's own small step budget without
+    depending on its exact value."""
+
+    def __init__(self) -> None:
+        self.messages = self
+        self.calls: list = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return FakeResponse(
+            [tool_use_block(f"tu_{len(self.calls)}", "read_file", {"path": "calc.py"})],
+            "tool_use",
+        )
+
+
+def test_run_task_plan_approved_proceeds_to_execution(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient(
+        [
+            # Planning call -- read-only, no tool calls needed to answer.
+            FakeResponse(
+                [
+                    text_block(
+                        '{"summary": "Add a docstring to add().", '
+                        '"steps": ["Read calc.py", "Patch in a docstring"]}'
+                    )
+                ],
+                "end_turn",
+            ),
+            # Execution, same shape as the docstring scenario above.
+            FakeResponse([tool_use_block("tu_1", "read_file", {"path": "calc.py"})], "tool_use"),
+            FakeResponse(
+                [
+                    tool_use_block(
+                        "tu_2",
+                        "apply_patch",
+                        {"path": "calc.py", "diff": make_diff("calc.py", BEFORE, AFTER)},
+                    )
+                ],
+                "tool_use",
+            ),
+            FakeResponse([text_block("Added the docstring.")], "end_turn"),
+        ]
+    )
+    approve_calls = []
+
+    def plan_approve_fn(pending):
+        approve_calls.append(pending)
+        return True
+
+    summary = run_task(
+        "Add a docstring to add() in calc.py.",
+        project,
+        client=client,
+        plan=True,
+        plan_approve_fn=plan_approve_fn,
+    )
+
+    assert len(approve_calls) == 1
+    assert approve_calls[0].summary == "Add a docstring to add()."
+    assert approve_calls[0].steps == ["Read calc.py", "Patch in a docstring"]
+
+    assert summary.status == "COMPLETE"
+    assert summary.plan is not None
+    assert summary.plan.steps == ["Read calc.py", "Patch in a docstring"]
+    assert (project / "calc.py").read_text() == AFTER
+
+    # Token/cost totals include both the planning and execution calls.
+    assert summary.total_input_tokens > 0
+
+    # The approved plan actually reached the execution agent's goal.
+    exec_first_call = client.messages.calls[1]
+    assert "A plan for this task was already proposed" in (
+        exec_first_call["messages"][0]["content"]
+    )
+
+
+def test_run_task_plan_rejected_executes_nothing(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient(
+        [
+            FakeResponse(
+                [
+                    text_block(
+                        '{"summary": "Add a docstring.", '
+                        '"steps": ["Read calc.py", "Patch it"]}'
+                    )
+                ],
+                "end_turn",
+            ),
+            # No execution responses canned at all: FakeClient raises if
+            # execution ever actually starts.
+        ]
+    )
+
+    summary = run_task(
+        "Add a docstring to add() in calc.py.",
+        project,
+        client=client,
+        plan=True,
+        plan_approve_fn=lambda pending: False,
+    )
+
+    assert summary.status == "PLAN_REJECTED"
+    assert summary.files_changed == []
+    assert summary.commands_run == []
+    assert summary.plan is not None
+    assert (project / "calc.py").read_text() == BEFORE  # untouched
+
+
+def test_run_task_plan_unparseable_is_reported_as_failed(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    client = FakeClient([FakeResponse([text_block("not json at all")], "end_turn")])
+    approve_calls = []
+
+    summary = run_task(
+        "Add a docstring to add() in calc.py.",
+        project,
+        client=client,
+        plan=True,
+        plan_approve_fn=lambda pending: approve_calls.append(pending) or True,
+    )
+
+    assert summary.status == "FAILED"
+    assert "Could not parse a plan" in summary.final_answer
+    assert summary.plan is None
+    assert approve_calls == []  # never reached -- there was nothing to approve
+    assert (project / "calc.py").read_text() == BEFORE
+
+
+def test_run_task_plan_budget_exceeded_is_reported_and_stops(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+    approve_calls = []
+
+    summary = run_task(
+        "Do something that never finishes.",
+        project,
+        client=_RepeatingReadClient(),
+        plan=True,
+        plan_approve_fn=lambda pending: approve_calls.append(pending) or True,
+    )
+
+    assert summary.status == "BUDGET_EXCEEDED"
+    assert summary.budget_exceeded is True
+    assert summary.plan is None
+    assert approve_calls == []  # execution's approval step never ran
+    assert (project / "calc.py").read_text() == BEFORE
+
+
+def test_run_task_plan_requires_plan_approve_fn(tmp_path) -> None:
+    project = sample_repo(tmp_path)
+
+    with pytest.raises(ValueError):
+        run_task("do something", project, client=FakeClient([]), plan=True)
+
+
+def test_run_task_plan_uses_its_own_small_budget_not_the_execution_one(tmp_path) -> None:
+    # Confirms DEFAULT_PLAN_MAX_STEPS is actually enforced during
+    # planning, independent of whatever execution budget is passed.
+    project = sample_repo(tmp_path)
+
+    summary = run_task(
+        "Do something that never finishes.",
+        project,
+        client=_RepeatingReadClient(),
+        plan=True,
+        plan_approve_fn=lambda pending: True,
+        max_steps=DEFAULT_PLAN_MAX_STEPS * 10,  # generous execution budget
+    )
+
+    assert summary.status == "BUDGET_EXCEEDED"
+
+
+def test_format_summary_includes_the_plan_when_present() -> None:
+    summary = TaskSummary(
+        status="COMPLETE",
+        final_answer="done",
+        files_changed=[],
+        commands_run=[],
+        total_input_tokens=1,
+        total_output_tokens=1,
+        total_cost_usd=0.0001,
+        budget_exceeded=False,
+        plan=PendingPlan(goal="x", summary="Add a docstring.", steps=["Read the file", "Patch it"]),
+    )
+
+    text = format_summary(summary)
+
+    assert "Add a docstring." in text
+    assert "1. Read the file" in text
+    assert "2. Patch it" in text
+
+
+def test_cli_do_plan_flag_reaches_run_task(tmp_path, monkeypatch) -> None:
+    project = sample_repo(tmp_path)
+    captured_kwargs = {}
+
+    def fake_run_task(task_description, project_root, **kwargs):
+        captured_kwargs.update(kwargs)
+        return TaskSummary(
+            status="COMPLETE",
+            final_answer="ok",
+            files_changed=[],
+            commands_run=[],
+            total_input_tokens=1,
+            total_output_tokens=1,
+            total_cost_usd=0.0001,
+            budget_exceeded=False,
+        )
+
+    monkeypatch.setattr("agentmeshai.cli.run_task", fake_run_task)
+
+    main(["do", "task", "--project-root", str(project), "--plan"])
+
+    assert captured_kwargs["plan"] is True
+    assert captured_kwargs["plan_approve_fn"] is not None
+
+
+def test_cli_do_without_plan_passes_false_and_none(tmp_path, monkeypatch) -> None:
+    project = sample_repo(tmp_path)
+    captured_kwargs = {}
+
+    def fake_run_task(task_description, project_root, **kwargs):
+        captured_kwargs.update(kwargs)
+        return TaskSummary(
+            status="COMPLETE",
+            final_answer="ok",
+            files_changed=[],
+            commands_run=[],
+            total_input_tokens=1,
+            total_output_tokens=1,
+            total_cost_usd=0.0001,
+            budget_exceeded=False,
+        )
+
+    monkeypatch.setattr("agentmeshai.cli.run_task", fake_run_task)
+
+    main(["do", "task", "--project-root", str(project)])
+
+    assert captured_kwargs["plan"] is False
+    assert captured_kwargs["plan_approve_fn"] is None
+
+
+def test_cli_do_plan_and_yes_auto_approves_without_prompting(tmp_path, monkeypatch) -> None:
+    project = sample_repo(tmp_path)
+    captured_kwargs = {}
+
+    def fake_run_task(task_description, project_root, **kwargs):
+        captured_kwargs.update(kwargs)
+        return TaskSummary(
+            status="COMPLETE",
+            final_answer="ok",
+            files_changed=[],
+            commands_run=[],
+            total_input_tokens=1,
+            total_output_tokens=1,
+            total_cost_usd=0.0001,
+            budget_exceeded=False,
+        )
+
+    def fail_if_called(prompt: str = "") -> str:
+        raise AssertionError("input() should never be called with --yes")
+
+    monkeypatch.setattr("agentmeshai.cli.run_task", fake_run_task)
+    monkeypatch.setattr("builtins.input", fail_if_called)
+
+    main(["do", "task", "--project-root", str(project), "--plan", "--yes"])
+
+    pending = PendingPlan(goal="task", summary="x", steps=["a"])
+    assert captured_kwargs["plan_approve_fn"](pending) is True
+
+
+def test_cli_do_plan_interactive_prompt_shows_the_plan_and_reads_input(capsys) -> None:
+    from agentmeshai.cli import _interactive_approve_plan
+
+    pending = PendingPlan(goal="task", summary="Do the thing", steps=["Step one", "Step two"])
+
+    result = _interactive_approve_plan(pending, read_line=lambda prompt: "y")
+
+    assert result is True
+    out = capsys.readouterr().out
+    assert "Do the thing" in out
+    assert "1. Step one" in out
+    assert "2. Step two" in out

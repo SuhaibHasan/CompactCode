@@ -21,6 +21,7 @@ from agentmeshai.tools import (
     PathTraversalError,
     PatchConflictError,
     register_default_tools,
+    register_read_only_tools,
 )
 
 
@@ -403,3 +404,22 @@ def test_register_default_tools_renders_valid_anthropic_tool_schemas(
             "path" in schema["input_schema"]["properties"]
             or schema["name"] in no_path_param
         )
+
+
+def test_register_read_only_tools_registers_exactly_the_safe_three(project) -> None:
+    registry = ToolRegistry()
+
+    register_read_only_tools(registry, project)
+
+    names = {schema["name"] for schema in registry.to_anthropic_tools()}
+    assert names == {"read_file", "glob_files", "search_text"}
+
+
+def test_register_read_only_tools_read_file_is_actually_callable(project) -> None:
+    (project / "notes.txt").write_text("hello\n")
+    registry = ToolRegistry()
+
+    register_read_only_tools(registry, project)
+
+    result = registry.get("read_file")(path="notes.txt")
+    assert result == "hello\n"
