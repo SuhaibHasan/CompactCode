@@ -1,0 +1,25 @@
+Traceback (most recent call last):
+  File "/home/user/project/db.py", line 44, in fetch_user
+    cursor.execute(query, params)
+  File "/home/user/project/db.py", line 12, in execute
+    raise sqlite3.OperationalError("no such table: users")
+sqlite3.OperationalError: no such table: users
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/home/user/project/api/handlers.py", line 30, in get_user
+    return db.fetch_user(user_id)
+  File "/home/user/project/api/middleware.py", line 22, in __call__
+    return self.handler(request)
+  File "/home/user/project/api/middleware.py", line 15, in __call__
+    return self.next(request)
+  File "/home/user/project/api/router.py", line 40, in route
+    return handler(request)
+  File "/home/user/project/api/router.py", line 18, in dispatch
+    return self.get_user(request)
+  File "/home/user/project/server.py", line 60, in handle_request
+    response = dispatch(request)
+  File "/home/user/project/server.py", line 12, in <module>
+    main()
+RuntimeError: failed to fetch user 42

@@ -1,0 +1,24 @@
+Traceback (most recent call last):
+  File "/home/user/project/main.py", line 5, in <module>
+    run_pipeline()
+  File "/home/user/project/pipeline.py", line 40, in run_pipeline
+    stage_one()
+  File "/home/user/project/pipeline.py", line 30, in stage_one
+    stage_two()
+  File "/home/user/project/pipeline.py", line 25, in stage_two
+    stage_three()
+  File "/home/user/project/pipeline.py", line 20, in stage_three
+    stage_four()
+  File "/home/user/project/pipeline.py", line 15, in stage_four
+    stage_five()
+  File "/home/user/project/transform.py", line 88, in stage_five
+    normalize(record)
+  File "/home/user/project/transform.py", line 60, in normalize
+    return _apply_rules(record, RULES)
+  File "/home/user/project/transform.py", line 45, in _apply_rules
+    rule.apply(record)
+  File "/home/user/project/rules/currency.py", line 18, in apply
+    convert(record["amount"], record["currency"])
+  File "/home/user/project/rules/currency.py", line 9, in convert
+    rate = RATES[currency]
+KeyError: 'XYZ'

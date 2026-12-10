@@ -1,0 +1,37 @@
+[project]
+name = "agentmeshai"
+version = "0.1.0"
+description = "A lightweight multi-agent orchestration framework with deterministic replay, first-class approval gates, and hard budget enforcement — plus the coding-agent tools and context optimizer built on top of it."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic>=0.40.0",
+    "tiktoken>=0.7.0",
+    "pydantic>=2.0",
+    "rapidfuzz>=3.0",
+]
+
+[project.optional-dependencies]
+mcp = [
+    "mcp>=1.0.0,<2.0.0",
+]
+dev = [
+    "pytest",
+    "agentmeshai[mcp]",
+]
+
+[project.scripts]
+compy = "agentmeshai.cli:main"
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["agentmeshai*", "context_optimizer*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: talks to the real Anthropic API; needs AGENTMESHAI_INTEGRATION=1 and credentials",
+]
